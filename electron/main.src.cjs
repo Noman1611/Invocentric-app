@@ -26,16 +26,31 @@ function getChromePath() {
   return null;
 }
 
-// Universal function to open any external link directly in Google Chrome
+// Universal function to open any external link directly in Google Chrome (hardened against command injection)
 function openInChrome(url) {
   if (!url || typeof url !== 'string') return false;
-  console.log('[ChromeLauncher] Request to open in Chrome:', url);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'mailto:') {
+      console.warn('[ChromeLauncher] Blocked disallowed URL scheme:', parsedUrl.protocol);
+      return false;
+    }
+  } catch (e) {
+    console.warn('[ChromeLauncher] Blocked invalid URL:', url);
+    return false;
+  }
+  const safeUrl = parsedUrl.toString();
+  console.log('[ChromeLauncher] Request to open in Chrome:', safeUrl);
 
   try {
+    if (parsedUrl.protocol === 'mailto:') {
+      shell.openExternal(safeUrl);
+      return true;
+    }
     const chromePath = getChromePath();
     if (chromePath) {
-      console.log(`[ChromeLauncher] Launching via binary: "${chromePath}"`);
-      const child = spawn(chromePath, [url], {
+      const child = spawn(chromePath, [safeUrl], {
         detached: true,
         stdio: 'ignore'
       });
@@ -43,36 +58,25 @@ function openInChrome(url) {
       return true;
     }
 
-    if (process.platform === 'win32') {
-      console.log('[ChromeLauncher] Spawning via Windows "start chrome" command...');
-      exec(`start chrome "${url.replace(/"/g, '\\"')}"`, (err) => {
-        if (err) {
-          console.warn('[ChromeLauncher] "start chrome" failed, falling back to shell.openExternal:', err);
-          shell.openExternal(url);
-        }
-      });
-      return true;
-    }
-
     if (process.platform === 'darwin') {
-      exec(`open -a "Google Chrome" "${url}"`, (err) => {
-        if (err) shell.openExternal(url);
-      });
+      const child = spawn('open', ['-a', 'Google Chrome', safeUrl], { detached: true, stdio: 'ignore' });
+      child.on('error', () => shell.openExternal(safeUrl));
+      child.unref();
       return true;
     }
 
     if (process.platform === 'linux') {
-      exec(`google-chrome "${url}" || google-chrome-stable "${url}"`, (err) => {
-        if (err) shell.openExternal(url);
-      });
+      const child = spawn('google-chrome', [safeUrl], { detached: true, stdio: 'ignore' });
+      child.on('error', () => shell.openExternal(safeUrl));
+      child.unref();
       return true;
     }
   } catch (err) {
     console.error('[ChromeLauncher] Unexpected error launching Chrome:', err);
   }
 
-  // Safe fallback to default browser if Chrome is completely absent
-  shell.openExternal(url);
+  // Safe fallback to default browser (Windows/others)
+  shell.openExternal(safeUrl);
   return true;
 }
 
@@ -108,16 +112,26 @@ app.on('second-instance', () => {
   }
 });
 
-// Ensure local app data directory exists for 100% private offline storage
-const localDbDir = path.join(app.getPath('userData'), 'local_db');
-if (!fs.existsSync(localDbDir)) {
-  fs.mkdirSync(localDbDir, { recursive: true });
-}
-
-// Dedicated folder for daily automated backups
-const backupDir = path.join(app.getPath('documents'), 'InvoCentric_Backups');
-if (!fs.existsSync(backupDir)) {
-  try { fs.mkdirSync(backupDir, { recursive: true }); } catch (e) {}
+// Local app data and backup directories (initialized safely when ready)
+let localDbDir = '';
+let backupDir = '';
+function ensureAppDirectories() {
+  try {
+    localDbDir = path.join(app.getPath('userData'), 'local_db');
+    if (!fs.existsSync(localDbDir)) {
+      fs.mkdirSync(localDbDir, { recursive: true });
+    }
+  } catch (e) {
+    console.warn('[Storage] Could not initialize local_db directory:', e);
+  }
+  try {
+    backupDir = path.join(app.getPath('documents'), 'InvoCentric_Backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+  } catch (e) {
+    console.warn('[Storage] Could not initialize backup directory:', e);
+  }
 }
 
 const http = require('http');
@@ -144,13 +158,26 @@ function startLocalServer(distDir) {
       '.webmanifest': 'application/manifest+json'
     };
 
+    const resolvedDistDir = path.resolve(distDir);
     const server = http.createServer((req, res) => {
-      let reqPath = decodeURIComponent(req.url.split('?')[0]);
+      let reqPath = '/';
+      try {
+        reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Bad Request');
+        return;
+      }
       if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
 
-      let filePath = path.join(distDir, reqPath);
+      let filePath = path.resolve(resolvedDistDir, '.' + reqPath);
+      if (!filePath.startsWith(resolvedDistDir + path.sep) && filePath !== path.join(resolvedDistDir, 'index.html')) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden');
+        return;
+      }
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-        filePath = path.join(distDir, 'index.html');
+        filePath = path.join(resolvedDistDir, 'index.html');
       }
 
       const ext = path.extname(filePath).toLowerCase();
@@ -162,8 +189,7 @@ function startLocalServer(distDir) {
           res.end('Not Found');
         } else {
           res.writeHead(200, {
-            'Content-Type': contentType,
-            'Access-Control-Allow-Origin': '*'
+            'Content-Type': contentType
           });
           res.end(data);
         }
@@ -266,15 +292,15 @@ function createWindow() {
       const parsed = new URL(url);
       const host = parsed.hostname.toLowerCase();
       const pathname = parsed.pathname.toLowerCase();
-      
+      const isExactOrSubdomain = (domain) => host === domain || host.endsWith('.' + domain);
+
       if (
-        host.includes('accounts.google.com') ||
-        host.includes('apis.google.com') ||
-        host.includes('firebaseapp.com') ||
-        host.includes('googleapis.com') ||
-        host.includes('google.com') ||
-        pathname.includes('/__/auth') ||
-        pathname.includes('/oauth')
+        isExactOrSubdomain('accounts.google.com') ||
+        isExactOrSubdomain('apis.google.com') ||
+        isExactOrSubdomain('firebaseapp.com') ||
+        isExactOrSubdomain('googleapis.com') ||
+        (isExactOrSubdomain('google.com') && (pathname.includes('/o/oauth') || pathname.includes('/signin') || pathname.includes('/accounts'))) ||
+        pathname.includes('/__/auth')
       ) {
         return true;
       }
@@ -455,9 +481,10 @@ ipcMain.handle('print-silent', async (event, options = {}) => {
 ipcMain.handle('print-to-pdf', async (event, defaultName = 'Invoice.pdf') => {
   if (!mainWindow) return { success: false };
   try {
+    const safeDefaultName = path.basename(String(defaultName || 'Invoice.pdf')).replace(/[^\w.\- ()]/g, '_') || 'Invoice.pdf';
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: 'Save Invoice PDF',
-      defaultPath: path.join(app.getPath('documents'), defaultName),
+      defaultPath: path.join(app.getPath('documents'), safeDefaultName),
       filters: [{ name: 'PDF Document', extensions: ['pdf'] }]
     });
     if (canceled || !filePath) return { success: false, canceled: true };
@@ -579,21 +606,10 @@ app.on('web-contents-created', (event, contents) => {
 
 // App lifecycle
 app.whenReady().then(() => {
+  ensureAppDirectories();
   createWindow();
 
-  if (app.isPackaged && autoUpdater) {
-    // Check for updates immediately on startup (1.5 seconds after launch)
-    setTimeout(() => {
-      try {
-        console.log('[AutoUpdater] Checking for updates immediately on software startup...');
-        autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-          console.error('[AutoUpdater] Startup update check failed:', err?.message || err);
-        });
-      } catch (err) {
-        console.error('[AutoUpdater] Error initiating startup auto update check:', err);
-      }
-    }, 1500);
-  }
+  // Startup auto-updater is driven cleanly by renderer updateService.ts via IPC to avoid duplicate racing checks
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

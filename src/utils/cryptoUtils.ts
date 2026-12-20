@@ -40,15 +40,15 @@ export const clearMemoryCache = () => {
 };
 
 export const setSecureStorage = (key: string, data: any, silent = false) => {
-  const cached = memoryCache.get(key);
-  if (cached && cached.parsed === data) {
-    return;
-  }
-  const encrypted = encryptData(data);
-  localStorage.setItem(key, encrypted);
-  memoryCache.set(key, { raw: encrypted, parsed: data });
-  if (!silent && typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('local_db_write', { detail: { key, data } }));
+  try {
+    const encrypted = encryptData(data);
+    localStorage.setItem(key, encrypted);
+    memoryCache.set(key, { raw: encrypted, parsed: data });
+    if (!silent && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('local_db_write', { detail: { key, data } }));
+    }
+  } catch (err) {
+    console.warn(`[cryptoUtils] Storage write failed for ${key} (quota or privacy mode):`, err);
   }
 };
 
@@ -69,8 +69,8 @@ export const getSecureStorage = (key: string, fallbackValue: any = null): any =>
   if (raw.startsWith('[') || raw.startsWith('{')) {
     try {
        const parsed = JSON.parse(raw);
-       // Automatically encrypt old data to migrate it
-       setSecureStorage(key, parsed);
+       // Migrate silently without firing events during a read
+       setSecureStorage(key, parsed, true);
        return parsed;
     } catch {
        // Ignore, it's probably encrypted

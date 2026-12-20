@@ -1,8 +1,8 @@
-version: 1.0.58
+version: 1.0.59
 files:
   - url: InvoCentric-Setup.exe
-    sha512: 9ZxBEj/tbywIGBd6CS7vVH6gD9pX6rVPGiq0g8a8fKZGNerKo4mcYOf2MWeDpMPJU1I0s1Iz7TF++xgM9e/HxQ==
-    size: 133547632
+    sha512: dTrot73nI29v8Dlskcqq5cf2T4OH4FZjKJGhoBAdRh8Am7g0w+alKT8QaWU9Mhvm8gALLcj6yRAT5ddBGmNiPA==
+    size: 133550733
 path: InvoCentric-Setup.exe
-sha512: 9ZxBEj/tbywIGBd6CS7vVH6gD9pX6rVPGiq0g8a8fKZGNerKo4mcYOf2MWeDpMPJU1I0s1Iz7TF++xgM9e/HxQ==
-releaseDate: '2026-11-24T10:17:58.324Z'
+sha512: dTrot73nI29v8Dlskcqq5cf2T4OH4FZjKJGhoBAdRh8Am7g0w+alKT8QaWU9Mhvm8gALLcj6yRAT5ddBGmNiPA==
+releaseDate: '2026-12-20T17:27:58.396Z'

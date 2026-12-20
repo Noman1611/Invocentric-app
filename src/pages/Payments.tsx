@@ -942,7 +942,10 @@ export default function PaymentsPage() {
                       <input
                         type="checkbox"
                         checked={m.selected}
-                        onChange={() => {}}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => {
+                          setReconcileMatches(prev => prev.map((item, i) => i === idx ? { ...item, selected: !item.selected } : item));
+                        }}
                         className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 shrink-0"
                       />
                       <div className="min-w-0">

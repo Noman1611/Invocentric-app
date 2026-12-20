@@ -1,17 +1,147 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (InvoCentric)
+// ===============================================================
+//
+// Collection: users/{userId}
+//   - id: string (optional) - matches Auth UID
+//   - email, display_name, owner_name, business_name: string|null (bounded)
+//   - phone, gstin, upi_id, app_mode: string|null (bounded)
+//   - address: string|null (<= 1000 chars)
+//   - photo_url, profile_photo_url, logo_url, signature_url: string|null (<= 900000 chars; supports data URIs)
+//   - Privileged / Billing / Lifecycle fields (admin-only on update; default-only on non-admin create):
+//     is_admin (bool), role (string), plan (string), plan_tier (string),
+//     plan_status (string), subscription_status (string), subscription_type (string),
+//     plan_renews_at (string|timestamp|null), free_trial_claimed (bool),
+//     free_trial_claimed_at (string|timestamp|null), claim_receipt_no (string|null),
+//     status (string)
+//
+// Collection: items/{itemId}
+//   - user_id: string (required, immutable for non-admins)
+//   - name: string (required, 1..200 chars)
+//   - price: number (required, >= 0)
+//   - stock: number (required)
+//   - Optional metadata (description, unit, category, barcode, hsn, size, batch,
+//     batch_no, serial_no, custom_box, internal_notes, serials list <= 5000)
+//
+// Collection: customers/{customerId}
+//   - user_id: string (required, immutable for non-admins)
+//   - name: string (required, 1..200 chars)
+//   - email: string|null (optional, <= 200 chars)
+//   - Optional metadata (company_name, gst_number, phone, address, notes,
+//     party_type, photo_url <= 900000, custom_fields list <= 50)
+//
+// Collection: invoices/{invoiceId}
+//   - user_id: string (required, immutable for non-admins)
+//   - invoice_number: string|null (optional, <= 100 chars)
+//   - items: list (required, <= 500 items)
+//   - amount / total: number (>= 0)
+//   - Optional metadata (customer_name, notes, status, bill_type, currency, amount_words)
+//
+// Collection: quotations/{quotationId}
+//   - user_id: string (required, immutable for non-admins)
+//   - quotation_number / invoice_number: string|null (optional, <= 100 chars)
+//   - items: list (optional, <= 500 items)
+//   - amount / total: number (>= 0)
+//   - Optional metadata (customer_name, notes, status, bill_type, currency, amount_words)
+//
+// Collection: daily_book/{entryId}
+//   - user_id: string (required, immutable for non-admins)
+//   - date, category, type, payment_method: string|null (optional, bounded)
+//   - description, note, notes, title: string|null (optional, <= 1000 chars)
+//   - amount / debit / credit: number|null (optional, >= 0)
+//
+// Collection: payments/{paymentId}
+//   - user_id: string (required, immutable for non-admins)
+//   - amount: number (optional/required, >= 0)
+//   - Optional metadata (customer_name, note, method, invoice_id, customer_id, date)
+//
+// Collection: expenses/{expenseId}
+//   - user_id: string (required, immutable for non-admins)
+//   - amount: number (optional/required, >= 0)
+//   - Optional metadata (description, category, payment_method, note, notes, date)
+//
+// Collection: purchases/{purchaseId}
+//   - user_id: string (required, immutable for non-admins)
+//   - amount / total: number (optional, >= 0)
+//   - items: list (optional, <= 500 items)
+//   - Optional metadata (supplier_name, bill_no, invoice_number, notes, status, date)
+//
+// Collection: notifications/{notificationId}
+//   - user_id: string (required, immutable for non-admins)
+//   - text: string (required, 1..1000 chars)
+//   - read: bool (required; only 'read' and 'updated_at' mutable on update)
+//   - category, target_id, target_collection: string (optional, bounded)
+//
+// Collection: recycle_bin/{binDocId}
+//   - user_id: string (required, immutable for non-admins)
+//   - original_collection / _original_collection / original_id / _original_id: string (optional, <= 128 chars)
+//
+// Collection: templates/{templateId}
+//   - user_id: string (required, immutable for non-admins)
+//   - name: string (required, 1..200 chars)
+//   - base_template: string (required, 1..100 chars)
+//
+// Collection: support_tickets/{ticketId}
+//   - user_id: string (required, matches creator UID for non-admins, immutable)
+//   - user_email, user_name: string|null (optional, <= 200 chars)
+//   - subject: string (required, 1..300 chars)
+//   - message: string (required, 1..5000 chars)
+//   - status: string (required, enum: open|in_progress|resolved|closed; 'open' on non-admin create)
+//   - Admin-only update/delete
+//
+// Collection: subscription_requests/{requestId}
+//   - user_id: string (required, immutable)
+//   - status: string (enum: pending|approved|rejected; MUST be 'pending' on non-admin create)
+//   - amount: number (optional, >= 0)
+//   - Optional metadata (user_email, user_name, billing_cycle, payment_method, upi_id_ref, notes)
+//   - Admin-only update/delete (prevents self-approval)
+//
+// Collection: payments_subscription/{paymentSubId}
+//   - user_id: string (required)
+//   - amount: number (optional, >= 0)
+//   - Admin-only create/update/delete; owner/admin read
+//
+// Collection: subscription_receipts/{receiptId}
+//   - user_id: string (required)
+//   - Admin-only create/update/delete; owner/admin read
+//
+// Collection: email_logs/{logId}
+//   - Admin-only get/list/create/update/delete (server logs should use Firebase Admin SDK)
+//
+// Collection: system_config/{configId}
+//   - Signed-in users can read individual config docs (e.g., subscription_plans); admin-only write/list
+//
+// Collection: app_auth_sessions/{sessionId}
+//   - Mobile OAuth bridge (Chrome -> APK). sessionId length 16..128.
+//   - list disabled; get/delete allowed for valid sessionId; create requires valid status & int expires;
+//     update forbidden once status == 'authenticated'.
+//   - NOTE: Migrate to a signed server-side Admin SDK endpoint for production hardening.
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Helper Primitives
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
     function isSignedIn() {
       return request.auth != null;
     }
 
     function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+      return isSignedIn() && userId != null && request.auth.uid == userId;
     }
 
     function isValidId(id) {
-      return id is string && id.size() <= 128;
+      return id is string && id.size() >= 1 && id.size() <= 128;
+    }
+
+    function isValidSessionId(id) {
+      return id is string && id.size() >= 16 && id.size() <= 128;
     }
 
     function incoming() {
@@ -24,194 +154,495 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'nomanshaikh1999@gmail.com' ||
+        (request.auth.token.email == 'nomanshaikh1999@gmail.com' &&
+         request.auth.token.email_verified == true) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('is_admin', false) == true)
       );
     }
 
-    // Collection: Users
-    match /users/{userId} {
-      allow get: if isOwner(userId) || isAdmin();
-      allow list: if isAdmin();
-      allow create: if isOwner(userId) || isAdmin() || isSignedIn();
-      allow update: if (isOwner(userId) && (!incoming().diff(existing()).affectedKeys().hasAny(['is_admin']) || incoming().get('is_admin', false) == existing().get('is_admin', false)))
-                    || isAdmin()
-                    || incoming().diff(existing()).affectedKeys().hasOnly(['inactivity_reminder_status', 'inactivity_reminder_sent_at', 'inactivity_reminder_cycle_id', 'inactivity_reminder_error', 'last_active_at', 'updated_at']);
-      allow delete: if isOwner(userId) || isAdmin();
-    }
-
-    // Shared Entity Validation Helpers
     function isValidEntity(data) {
       return data.get('user_id', null) == request.auth.uid || isAdmin();
     }
 
+    function isDocOwnerOrAdmin() {
+      return isOwner(existing().get('user_id', null)) || isAdmin();
+    }
+
+    function isUserIdImmutable() {
+      return incoming().get('user_id', existing().get('user_id', null)) ==
+             existing().get('user_id', null);
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, field, minVal) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is number && data[field] >= minVal);
+    }
+
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalString(data, 'display_name', 200) &&
+             isValidOptionalString(data, 'owner_name', 200) &&
+             isValidOptionalString(data, 'business_name', 200) &&
+             isValidOptionalString(data, 'phone', 50) &&
+             isValidOptionalString(data, 'address', 1000) &&
+             isValidOptionalString(data, 'gstin', 50) &&
+             isValidOptionalString(data, 'upi_id', 128) &&
+             isValidOptionalString(data, 'app_mode', 32) &&
+             isValidOptionalString(data, 'photo_url', 900000) &&
+             isValidOptionalString(data, 'profile_photo_url', 900000) &&
+             isValidOptionalString(data, 'logo_url', 900000) &&
+             isValidOptionalString(data, 'signature_url', 900000);
+    }
+
+    function isValidNonAdminUserCreate(data) {
+      return data.get('is_admin', false) == false &&
+             data.get('role', 'user') == 'user' &&
+             !(data.get('role', 'user') in ['admin', 'owner']) &&
+             data.get('plan', 'free') == 'free' &&
+             data.get('plan_tier', 'free') == 'free' &&
+             !(data.get('subscription_status', '') in ['pro', 'active']) &&
+             isValidUserProfile(data);
+    }
+
+    function arePrivilegedUserFieldsUnchanged() {
+      return !incoming().diff(existing()).affectedKeys().hasAny([
+        'is_admin',
+        'role',
+        'plan',
+        'plan_tier',
+        'plan_status',
+        'subscription_status',
+        'subscription_type',
+        'plan_renews_at',
+        'free_trial_claimed',
+        'free_trial_claimed_at',
+        'claim_receipt_no',
+        'status'
+      ]);
+    }
+
+    function isValidItem(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             data.price is number && data.price >= 0 &&
+             data.stock is number &&
+             isValidOptionalString(data, 'description', 2000) &&
+             isValidOptionalString(data, 'internal_notes', 2000) &&
+             isValidOptionalString(data, 'unit', 50) &&
+             isValidOptionalString(data, 'category', 100) &&
+             isValidOptionalString(data, 'barcode', 128) &&
+             isValidOptionalString(data, 'hsn', 50) &&
+             isValidOptionalString(data, 'size', 50) &&
+             isValidOptionalString(data, 'batch', 100) &&
+             isValidOptionalString(data, 'batch_no', 100) &&
+             isValidOptionalString(data, 'serial_no', 500) &&
+             isValidOptionalString(data, 'custom_box', 500) &&
+             isValidOptionalList(data, 'serials', 5000);
+    }
+
+    function isValidCustomer(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalString(data, 'company_name', 200) &&
+             isValidOptionalString(data, 'gst_number', 50) &&
+             isValidOptionalString(data, 'phone', 50) &&
+             isValidOptionalString(data, 'address', 1000) &&
+             isValidOptionalString(data, 'notes', 2000) &&
+             isValidOptionalString(data, 'party_type', 50) &&
+             isValidOptionalString(data, 'photo_url', 900000) &&
+             isValidOptionalList(data, 'custom_fields', 50);
+    }
+
+    function isValidInvoice(data) {
+      let amount = data.get('amount', data.get('total', 0));
+      return isValidOptionalString(data, 'invoice_number', 100) &&
+             data.items is list && data.items.size() <= 500 &&
+             amount is number && amount >= 0 &&
+             isValidOptionalString(data, 'customer_name', 200) &&
+             isValidOptionalString(data, 'notes', 5000) &&
+             isValidOptionalString(data, 'status', 50) &&
+             isValidOptionalString(data, 'bill_type', 50) &&
+             isValidOptionalString(data, 'currency', 16) &&
+             isValidOptionalString(data, 'amount_words', 500);
+    }
+
+    function isValidQuotation(data) {
+      let amount = data.get('amount', data.get('total', 0));
+      return isValidOptionalString(data, 'quotation_number', 100) &&
+             isValidOptionalString(data, 'invoice_number', 100) &&
+             isValidOptionalList(data, 'items', 500) &&
+             amount is number && amount >= 0 &&
+             isValidOptionalString(data, 'customer_name', 200) &&
+             isValidOptionalString(data, 'notes', 5000) &&
+             isValidOptionalString(data, 'status', 50) &&
+             isValidOptionalString(data, 'bill_type', 50) &&
+             isValidOptionalString(data, 'currency', 16) &&
+             isValidOptionalString(data, 'amount_words', 500);
+    }
+
+    function isValidDailyBookEntry(data) {
+      return isValidOptionalString(data, 'date', 64) &&
+             isValidOptionalString(data, 'title', 300) &&
+             isValidOptionalString(data, 'description', 1000) &&
+             isValidOptionalString(data, 'note', 1000) &&
+             isValidOptionalString(data, 'notes', 1000) &&
+             isValidOptionalString(data, 'category', 100) &&
+             isValidOptionalString(data, 'type', 64) &&
+             isValidOptionalString(data, 'payment_method', 64) &&
+             isValidOptionalNumber(data, 'amount', 0) &&
+             isValidOptionalNumber(data, 'debit', 0) &&
+             isValidOptionalNumber(data, 'credit', 0);
+    }
+
+    function isValidPayment(data) {
+      return isValidOptionalNumber(data, 'amount', 0) &&
+             isValidOptionalString(data, 'customer_name', 200) &&
+             isValidOptionalString(data, 'customer_id', 128) &&
+             isValidOptionalString(data, 'invoice_id', 128) &&
+             isValidOptionalString(data, 'note', 1000) &&
+             isValidOptionalString(data, 'method', 64) &&
+             isValidOptionalString(data, 'date', 64);
+    }
+
+    function isValidExpense(data) {
+      return isValidOptionalNumber(data, 'amount', 0) &&
+             isValidOptionalString(data, 'description', 1000) &&
+             isValidOptionalString(data, 'category', 100) &&
+             isValidOptionalString(data, 'payment_method', 64) &&
+             isValidOptionalString(data, 'note', 1000) &&
+             isValidOptionalString(data, 'notes', 1000) &&
+             isValidOptionalString(data, 'date', 64);
+    }
+
+    function isValidPurchase(data) {
+      let amount = data.get('amount', data.get('total', 0));
+      return amount is number && amount >= 0 &&
+             isValidOptionalList(data, 'items', 500) &&
+             isValidOptionalString(data, 'supplier_name', 200) &&
+             isValidOptionalString(data, 'bill_no', 100) &&
+             isValidOptionalString(data, 'invoice_number', 100) &&
+             isValidOptionalString(data, 'notes', 2000) &&
+             isValidOptionalString(data, 'status', 50) &&
+             isValidOptionalString(data, 'date', 64);
+    }
+
+    function isValidNotification(data) {
+      return data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+             data.read is bool &&
+             isValidOptionalString(data, 'category', 64) &&
+             isValidOptionalString(data, 'target_id', 128) &&
+             isValidOptionalString(data, 'target_collection', 64);
+    }
+
+    function isValidRecycleBinDoc(data) {
+      return isValidOptionalString(data, 'original_collection', 128) &&
+             isValidOptionalString(data, '_original_collection', 128) &&
+             isValidOptionalString(data, 'original_id', 128) &&
+             isValidOptionalString(data, '_original_id', 128);
+    }
+
+    function isValidTemplate(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             data.base_template is string && data.base_template.size() >= 1 && data.base_template.size() <= 100;
+    }
+
+    function isValidSubscriptionRequest(data) {
+      return data.get('status', 'pending') in ['pending', 'approved', 'rejected'] &&
+             isValidOptionalNumber(data, 'amount', 0) &&
+             isValidOptionalString(data, 'user_email', 200) &&
+             isValidOptionalString(data, 'user_name', 200) &&
+             isValidOptionalString(data, 'billing_cycle', 32) &&
+             isValidOptionalString(data, 'payment_method', 64) &&
+             isValidOptionalString(data, 'upi_id_ref', 200) &&
+             isValidOptionalString(data, 'notes', 1000);
+    }
+
+    function isValidPaymentSubscription(data) {
+      return isValidOptionalNumber(data, 'amount', 0) &&
+             isValidOptionalString(data, 'user_email', 200) &&
+             isValidOptionalString(data, 'billing_cycle', 32) &&
+             isValidOptionalString(data, 'payment_method', 64) &&
+             isValidOptionalString(data, 'status', 50) &&
+             isValidOptionalString(data, 'note', 1000) &&
+             isValidOptionalString(data, 'date', 64);
+    }
+
+    function isValidSupportTicket(data) {
+      return data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 128 &&
+             isValidOptionalString(data, 'user_email', 200) &&
+             isValidOptionalString(data, 'user_name', 200) &&
+             data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 300 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 5000 &&
+             data.status in ['open', 'in_progress', 'resolved', 'closed'];
+    }
+
+    function isValidEmailLog(data) {
+      return isValidOptionalString(data, 'recipient_email', 200) &&
+             isValidOptionalString(data, 'email_type', 100) &&
+             isValidOptionalString(data, 'subject', 500) &&
+             isValidOptionalString(data, 'status', 50) &&
+             isValidOptionalString(data, 'error', 2000) &&
+             isValidOptionalString(data, 'delivery_mode', 50) &&
+             isValidOptionalString(data, 'recipient_name', 200) &&
+             isValidOptionalString(data, 'business_name', 200) &&
+             isValidOptionalString(data, 'user_id', 128);
+    }
+
+    function isValidAuthSession(data) {
+      return data.keys().hasAll(['status', 'expires']) &&
+             data.status in ['pending', 'authenticated'] &&
+             data.expires is int &&
+             isValidOptionalString(data, 'sessionId', 128) &&
+             isValidOptionalString(data, 'uid', 128) &&
+             isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalString(data, 'displayName', 200) &&
+             isValidOptionalString(data, 'photoURL', 2000) &&
+             isValidOptionalString(data, 'idToken', 8192) &&
+             isValidOptionalString(data, 'accessToken', 4096) &&
+             isValidOptionalString(data, 'googleIdToken', 8192) &&
+             isValidOptionalString(data, 'googleAccessToken', 4096) &&
+             isValidOptionalString(data, 'firebaseIdToken', 8192);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Collection: Users
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && (
+                      (isOwner(userId) && isValidNonAdminUserCreate(incoming())) ||
+                      isAdmin()
+                    );
+      allow update: if (isOwner(userId) &&
+                        arePrivilegedUserFieldsUnchanged() &&
+                        isValidUserProfile(incoming())) ||
+                       isAdmin();
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
     // Collection: Items
     match /items/{itemId} {
-      function isValidItem(data) {
-        return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
-               data.price is number && data.price >= 0 &&
-               data.stock is number;
-      }
-
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidId(itemId) && 
+      allow create: if isSignedIn() && isValidId(itemId) &&
                     isValidEntity(incoming()) && isValidItem(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin()) &&
-                    incoming().get('user_id', existing().get('user_id', request.auth.uid)) == existing().get('user_id', request.auth.uid) &&
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
                     isValidItem(incoming());
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Customers
     match /customers/{customerId} {
-      function isValidCustomer(data) {
-        return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
-               (data.email == null || (data.email is string && data.email.size() <= 200));
-      }
-
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
       allow create: if isSignedIn() && isValidId(customerId) &&
                     isValidEntity(incoming()) && isValidCustomer(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin()) &&
-                    incoming().get('user_id', existing().get('user_id', request.auth.uid)) == existing().get('user_id', request.auth.uid) &&
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
                     isValidCustomer(incoming());
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Invoices
     match /invoices/{invoiceId} {
-      function isValidInvoice(data) {
-        let amount = data.get('amount', data.get('total', 0));
-        return (data.get('invoice_number', null) == null || data.invoice_number is string) &&
-               data.items is list && data.items.size() <= 500 &&
-               amount is number && amount >= 0;
-      }
-
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && 
+      allow create: if isSignedIn() && isValidId(invoiceId) &&
                     isValidEntity(incoming()) && isValidInvoice(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin()) &&
-                    incoming().get('user_id', existing().get('user_id', request.auth.uid)) == existing().get('user_id', request.auth.uid) &&
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
                     isValidInvoice(incoming());
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow delete: if isDocOwnerOrAdmin();
+    }
+
+    // Collection: Quotations
+    match /quotations/{quotationId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(quotationId) &&
+                    isValidEntity(incoming()) && isValidQuotation(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidQuotation(incoming());
+      allow delete: if isDocOwnerOrAdmin();
+    }
+
+    // Collection: Daily Book
+    match /daily_book/{entryId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(entryId) &&
+                    isValidEntity(incoming()) && isValidDailyBookEntry(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidDailyBookEntry(incoming());
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Payments
     match /payments/{paymentId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow create: if isSignedIn() && isValidId(paymentId) &&
+                    isValidEntity(incoming()) && isValidPayment(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidPayment(incoming());
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Expenses
     match /expenses/{expenseId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow create: if isSignedIn() && isValidId(expenseId) &&
+                    isValidEntity(incoming()) && isValidExpense(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidExpense(incoming());
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Purchases
     match /purchases/{purchaseId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow create: if isSignedIn() && isValidId(purchaseId) &&
+                    isValidEntity(incoming()) && isValidPurchase(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidPurchase(incoming());
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Notifications
     match /notifications/{notificationId} {
-      function isValidNotification(data) {
-        return data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
-               data.read is bool &&
-               (!data.keys().hasAny(['category']) || data.category is string) &&
-               (!data.keys().hasAny(['target_id']) || data.target_id is string) &&
-               (!data.keys().hasAny(['target_collection']) || data.target_collection is string);
-      }
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
       allow create: if isSignedIn() && isValidId(notificationId) &&
                     isValidEntity(incoming()) && isValidNotification(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin()) &&
-                    incoming().user_id == existing().get('user_id', incoming().user_id) &&
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
                     isValidNotification(incoming()) &&
                     incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updated_at']);
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Recycle Bin
     match /recycle_bin/{binDocId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin());
-      allow delete: if (isOwner(existing().get('user_id', null)) || isAdmin());
-    }
-
-    // Collection: Payments Subscription
-    match /payments_subscription/{paymentSubId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow delete: if isAdmin();
-    }
-
-    // Collection: Subscription Requests
-    match /subscription_requests/{requestId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
-    }
-
-    // Collection: Subscription Receipts
-    match /subscription_receipts/{receiptId} {
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
-      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && isValidEntity(incoming());
-      allow update: if isAdmin();
-      allow delete: if isAdmin();
-    }
-
-    // Collection: Email Logs
-    match /email_logs/{logId} {
-      allow get, list: if isAdmin();
-      allow create: if true;
-      allow update, delete: if isAdmin();
+      allow create: if isSignedIn() && isValidId(binDocId) &&
+                    isValidEntity(incoming()) && isValidRecycleBinDoc(incoming());
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
+                    isValidRecycleBinDoc(incoming());
+      allow delete: if isDocOwnerOrAdmin();
     }
 
     // Collection: Templates
     match /templates/{templateId} {
-      function isValidTemplate(data) {
-        return data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
-               data.base_template is string && data.base_template.size() >= 1 && data.base_template.size() <= 100;
-      }
-
-      allow get: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow get: if isDocOwnerOrAdmin();
       allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
       allow create: if isSignedIn() && isValidId(templateId) &&
                     isValidEntity(incoming()) && isValidTemplate(incoming());
-      allow update: if (isOwner(existing().get('user_id', null)) || isAdmin()) &&
-                    incoming().user_id == existing().get('user_id', incoming().user_id) &&
+      allow update: if isDocOwnerOrAdmin() &&
+                    isUserIdImmutable() &&
                     isValidTemplate(incoming());
-      allow delete: if isOwner(existing().get('user_id', null)) || isAdmin();
+      allow delete: if isDocOwnerOrAdmin();
     }
+
+    // Collection: Support Tickets
+    match /support_tickets/{ticketId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(ticketId) &&
+                    isValidEntity(incoming()) &&
+                    isValidSupportTicket(incoming()) &&
+                    (incoming().status == 'open' || isAdmin());
+      allow update: if isAdmin() && isValidSupportTicket(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // Collection: Payments Subscription (admin-only writes)
+    match /payments_subscription/{paymentSubId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(paymentSubId) && isValidPaymentSubscription(incoming());
+      allow update: if isAdmin() && isValidPaymentSubscription(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // Collection: Subscription Requests (non-admins can only create 'pending'; admin-only approve/update/delete)
+    match /subscription_requests/{requestId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(requestId) &&
+                    isValidEntity(incoming()) &&
+                    isValidSubscriptionRequest(incoming()) &&
+                    (incoming().get('status', 'pending') == 'pending' || isAdmin());
+      allow update: if isAdmin() && isValidSubscriptionRequest(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // Collection: Subscription Receipts (admin-only writes)
+    match /subscription_receipts/{receiptId} {
+      allow get: if isDocOwnerOrAdmin();
+      allow list: if isSignedIn() && (resource.data.get('user_id', null) == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(receiptId);
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Collection: Email Logs (admin-only; server should write via Firebase Admin SDK)
+    match /email_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidEmailLog(incoming());
+      allow update, delete: if isAdmin();
+    }
+
+    // Collection: System Config (signed-in read, admin write)
+    match /system_config/{configId} {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if isAdmin();
+    }
+
     // Collection: Mobile Auth Handshake Sessions (Chrome OAuth to APK bridge)
+    // NOTE: Move behind a signed server-side Admin SDK endpoint in the future.
     match /app_auth_sessions/{sessionId} {
-      allow get: if true;
+      allow get: if isValidSessionId(sessionId);
       allow list: if false;
-      allow create, update, delete: if isValidId(sessionId);
+      allow create: if isValidSessionId(sessionId) && isValidAuthSession(incoming());
+      allow update: if isValidSessionId(sessionId) &&
+                    existing().get('status', '') != 'authenticated' &&
+                    isValidAuthSession(incoming());
+      allow delete: if isValidSessionId(sessionId);
+    }
+
+    // Default Deny Everything Else
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
-

@@ -100,19 +100,12 @@ function getResilientLocalData(colName: string, userId: string, userEmail?: stri
   const currentKey = `offline_${colName}_${userId}`;
   const currentData = getSecureStorage(currentKey, []);
   if (Array.isArray(currentData) && currentData.length > 0) {
-    // Sanitize foreign records but NEVER discard records if all would be lost
+    // Strictly isolate records to this user's candidate UIDs (never leak or remap foreign accounts)
     const validData = currentData.filter((item: any) => {
       if (!item) return false;
       if (!item.user_id) return true;
       return candidateUids.includes(item.user_id);
     });
-
-    // If filtering by candidate UIDs wiped all items, preserve the items by remapping user_id
-    if (validData.length === 0 && currentData.length > 0) {
-      const remapped = currentData.map((item: any) => ({ ...item, user_id: userId }));
-      setSecureStorage(currentKey, remapped);
-      return remapped;
-    }
 
     if (validData.length !== currentData.length) {
       setSecureStorage(currentKey, validData);
@@ -120,22 +113,10 @@ function getResilientLocalData(colName: string, userId: string, userEmail?: stri
     return validData;
   }
 
-  // Fallback 1: Check localDbEngine storage key
-  const localDbData = getSecureStorage(`local_offline_${colName}`, []);
-  if (Array.isArray(localDbData) && localDbData.length > 0) {
-    const remapped = localDbData.map((item: any) => ({ ...item, user_id: userId }));
-    setSecureStorage(currentKey, remapped);
-    console.log(`[useData] Recovered ${remapped.length} ${colName} from local_offline_${colName} for user ${userId}`);
-    return remapped;
-  }
-
-  // Fallback 2: Check offline_guest storage
-  const guestData = getSecureStorage(`offline_${colName}_offline_guest`, []);
-  if (Array.isArray(guestData) && guestData.length > 0) {
-    const remapped = guestData.map((item: any) => ({ ...item, user_id: userId }));
-    setSecureStorage(currentKey, remapped);
-    console.log(`[useData] Recovered ${remapped.length} ${colName} from offline_guest for user ${userId}`);
-    return remapped;
+  // Fallback 1: Check offline_guest storage ONLY when actively in offline_guest mode
+  if (userId === 'offline_guest') {
+    const guestData = getSecureStorage(`offline_${colName}_offline_guest`, []);
+    return Array.isArray(guestData) ? guestData : [];
   }
 
   if (typeof window === 'undefined') return [];
@@ -168,24 +149,21 @@ function getResilientLocalData(colName: string, userId: string, userEmail?: stri
     }
   }
 
-  // Fallback 4: If STILL empty, check ANY other offline_${colName}_* key on this device
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key && key.startsWith(`offline_${colName}_`)) {
-      const otherUid = key.replace(`offline_${colName}_`, '');
-      if (otherUid && otherUid !== userId) {
-        const legacyList = getSecureStorage(key, []);
-        if (Array.isArray(legacyList) && legacyList.length > 0) {
-          const remapped = legacyList.map((item: any) => ({ ...item, user_id: userId }));
-          setSecureStorage(currentKey, remapped);
-          console.log(`[useData] Recovered ${remapped.length} ${colName} from storage key ${key} for user ${userId}`);
-          return remapped;
-        }
-      }
-    }
-  }
-
   return [];
+}
+
+// Only retain local items absent from Firestore snapshot when genuinely pending offline upload
+function filterPendingLocalOnly(localData: any[], remoteIds: Set<string>, collectionName: string, userId: string): any[] {
+  const upserts = getSecureStorage(`offline_upserts_${userId}`, []);
+  const pendingIds = new Set(
+    (Array.isArray(upserts) ? upserts : [])
+      .filter((u: any) => u && u.collection === collectionName && u.item?.id)
+      .map((u: any) => u.item.id)
+  );
+  return localData.filter((item: any) => {
+    if (!item || !item.id || remoteIds.has(item.id)) return false;
+    return pendingIds.has(item.id) || item._sync_status === 'saved_locally';
+  });
 }
 
 export function useInvoices() {
@@ -222,9 +200,6 @@ export function useInvoices() {
       const uniqueLocal = finalData.filter((item: any, index: number, self: any[]) => index === self.findIndex((t: any) => t.id === item.id));
       setInvoices(uniqueLocal);
       setLoading(false);
-      if (uniqueLocal.length === 0) {
-        syncAllUserDataFromFirestore(user.uid, user.email).catch(() => { });
-      }
     };
 
     const handleLocalEvent = (e?: any) => {
@@ -270,10 +245,9 @@ export function useInvoices() {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = getResilientLocalData('invoices', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = filterPendingLocalOnly(localData, remoteIds, 'invoices', user.uid);
       const combined = [...data, ...unmigratedOrLocal];
 
       combined.sort((a, b) => new Date(b.created_at || b.date || 0).getTime() - new Date(a.created_at || a.date || 0).getTime());
@@ -339,9 +313,6 @@ export function useCustomers() {
       const uniqueLocal = finalData.filter((item: any, index: number, self: any[]) => index === self.findIndex((t: any) => t.id === item.id));
       setCustomers(uniqueLocal.sort((a: any, b: any) => (a.name || '').localeCompare(b.name || '')));
       setLoading(false);
-      if (uniqueLocal.length === 0) {
-        syncAllUserDataFromFirestore(user.uid, user.email).catch(() => { });
-      }
     };
 
     const handleLocalEvent = (e?: any) => {
@@ -383,10 +354,9 @@ export function useCustomers() {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = getResilientLocalData('customers', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = filterPendingLocalOnly(localData, remoteIds, 'customers', user.uid);
       const combined = [...data, ...unmigratedOrLocal];
 
       combined.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -452,9 +422,6 @@ export function useItems() {
       const uniqueLocal = finalData.filter((item: any, index: number, self: any[]) => index === self.findIndex((t: any) => t.id === item.id));
       setItems(uniqueLocal.sort((a: any, b: any) => (a.name || '').localeCompare(b.name || '')));
       setLoading(false);
-      if (uniqueLocal.length === 0) {
-        syncAllUserDataFromFirestore(user.uid, user.email).catch(() => { });
-      }
     };
 
     const handleLocalEvent = (e?: any) => {
@@ -496,10 +463,9 @@ export function useItems() {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = getResilientLocalData('items', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = filterPendingLocalOnly(localData, remoteIds, 'items', user.uid);
       const combined = [...data, ...unmigratedOrLocal];
 
       combined.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -617,10 +583,9 @@ export function usePayments(customerId?: string) {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = customerId ? [] : getResilientLocalData('payments', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = customerId ? [] : filterPendingLocalOnly(localData, remoteIds, 'payments', user.uid);
       let combined = [...data, ...unmigratedOrLocal];
       if (customerId) {
         combined = combined.filter((p: any) => p.customer_id === customerId);
@@ -732,10 +697,9 @@ export function useExpenses() {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = getResilientLocalData('expenses', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = filterPendingLocalOnly(localData, remoteIds, 'expenses', user.uid);
       const combined = [...data, ...unmigratedOrLocal];
 
       combined.sort((a, b) => new Date(b.date || b.created_at || 0).getTime() - new Date(a.date || a.created_at || 0).getTime());
@@ -842,10 +806,9 @@ export function usePurchases() {
         return { id: doc.id, ...d };
       });
 
-      // Preserve legacy-UID and local cache lookup during migration so an empty canonical-only snapshot cannot overwrite displayed data
       const localData = getResilientLocalData('purchases', user.uid, user.email);
-      const remoteIds = new Set(data.map(d => d.id));
-      const unmigratedOrLocal = localData.filter((item: any) => item && item.id && !remoteIds.has(item.id));
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const unmigratedOrLocal = filterPendingLocalOnly(localData, remoteIds, 'purchases', user.uid);
       const combined = [...data, ...unmigratedOrLocal];
 
       combined.sort((a, b) => new Date(b.date || b.created_at || 0).getTime() - new Date(a.date || a.created_at || 0).getTime());
@@ -1040,7 +1003,7 @@ export function useNotifications() {
     }, 4000);
 
     const loadLocal = () => {
-      const local = getResilientLocalData("notifications", user.uid);
+      const local = getResilientLocalData("notifications", user.uid, user.email);
       const uniqueLocal = local.filter((item: any, index: number, self: any[]) => index === self.findIndex((t: any) => t.id === item.id));
       const sorted = uniqueLocal.sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
       setNotifications(sorted);
@@ -1074,12 +1037,10 @@ export function useNotifications() {
       });
       data.sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 
-      const combined = [...data];
-      unmigratedOrLocal.forEach((item: any) => {
-        if (!combined.some(c => c.id === item.id)) {
-          combined.push(item);
-        }
-      });
+      const freshLocal = getResilientLocalData("notifications", user.uid, user.email);
+      const remoteIds = new Set<string>(data.map(d => String(d.id)));
+      const pendingLocal = filterPendingLocalOnly(freshLocal, remoteIds, 'notifications', user.uid);
+      const combined = [...data, ...pendingLocal];
 
       const finalData = mergeOfflineQueue(combined, "notifications", user.uid);
       setNotifications(finalData);
@@ -1215,7 +1176,8 @@ export function useRecycleBin() {
           // Handled and logged error
         }
         const fallback = getSecureStorage(`offline_recycle_bin_${user.uid}`, []);
-        setRecycleBinItems(purgeExpired(fallback));
+        const mergedFallback = mergeOfflineQueue(Array.isArray(fallback) ? fallback : [], 'recycle_bin', user.uid);
+        setRecycleBinItems(purgeExpired(mergedFallback));
         setLoading(false);
       }
     );

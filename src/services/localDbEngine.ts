@@ -25,7 +25,7 @@ export interface LocalDbStats {
   lastUpdated: string | null;
 }
 
-const COLLECTIONS = ['invoices', 'items', 'customers', 'expenses', 'purchases', 'quotations', 'payments', 'users', 'recycle_bin', 'settings'] as const;
+const COLLECTIONS = ['invoices', 'items', 'customers', 'expenses', 'purchases', 'quotations', 'payments', 'daily_book', 'notifications', 'templates', 'users', 'recycle_bin', 'settings'] as const;
 type LocalCollection = typeof COLLECTIONS[number];
 
 class LocalDbEngine {

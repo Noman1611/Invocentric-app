@@ -167,24 +167,18 @@ export function sanitizeUserProfile(profile: any, userEmail?: string | null, use
     clean.is_admin = false;
     clean.role = 'user';
 
-    const rawOwner = String(clean.owner_name || '').toLowerCase();
-    const rawBusiness = String(clean.business_name || '').toLowerCase().trim();
-    const rawPhone = String(clean.phone || '').trim();
-    const rawAddress = String(clean.address || '').toLowerCase();
-    const rawUpi = String(clean.upi_id || '').toLowerCase();
+    const rawPhone = String(clean.phone || '').replace(/\D/g, '');
+    const rawUpi = String(clean.upi_id || '').toLowerCase().trim();
+    const rawEmailField = String(clean.email || '').toLowerCase().trim();
 
-    // Detect if infected with Noman's profile data
-    if (
-      rawOwner.includes('noman') ||
-      rawOwner.includes('shekh') ||
-      rawBusiness.includes('graphic designer') ||
-      rawBusiness.includes('noman') ||
-      rawBusiness.includes('invocentric main') ||
-      rawPhone.includes('9824194869') ||
-      rawAddress.includes('patan') ||
-      rawUpi.includes('shekhnoman') ||
-      rawUpi.includes('noman')
-    ) {
+    // Only clear if exact hardcoded owner identifiers leaked into a non-owner account
+    const isExactOwnerLeak =
+      rawEmailField === 'nomanshaikh1999@gmail.com' ||
+      rawUpi === 'shekhnoman@sbi' ||
+      rawUpi.startsWith('shekhnoman@') ||
+      (rawPhone.endsWith('9824194869') && rawUpi.includes('noman'));
+
+    if (isExactOwnerLeak) {
       const emailUsername = email ? email.split('@')[0] : '';
       const fallbackName = userDisplayName || (emailUsername ? emailUsername.charAt(0).toUpperCase() + emailUsername.slice(1) : '');
       clean.owner_name = fallbackName;

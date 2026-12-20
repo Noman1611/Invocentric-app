@@ -77,7 +77,7 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useInvoices, useCustomers, useItems, useNotifications, useSettings } from './hooks/useData';
 import { getSecureStorage, setSecureStorage } from './utils/cryptoUtils';
-import { getStoredUserProfile, saveStoredUserProfile } from './utils/settingsStorage';
+import { getStoredUserProfile, saveStoredUserProfile, sanitizeFirestorePayload } from './utils/settingsStorage';
 import { dbService } from './services/dbService';
 import { getRelativeTimeString } from './utils/dateUtils';
 import { db, auth } from './lib/firebase';
@@ -122,15 +122,21 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
       const event = new CustomEvent('invocentric-global-scan', { detail: { code } });
       window.dispatchEvent(event);
 
-      // Automatically type/insert into active focused input or textarea across any section
-      const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement;
-      if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
-        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set ||
-                                      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
-        if (nativeInputValueSetter) {
-          nativeInputValueSetter.call(activeEl, code);
-          activeEl.dispatchEvent(new Event('input', { bubbles: true }));
-          activeEl.dispatchEvent(new Event('change', { bubbles: true }));
+      // Insert barcode ONLY into safe target inputs (never overwrite passwords, notes, or arbitrary text fields)
+      const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+      if (activeEl && activeEl.tagName === 'INPUT') {
+        const inputType = (activeEl.type || 'text').toLowerCase();
+        const isAllowedTarget =
+          activeEl.hasAttribute('data-barcode-target') ||
+          inputType === 'search' ||
+          /barcode|sku|search|code|scan/i.test(`${activeEl.name} ${activeEl.id} ${activeEl.placeholder}`);
+        if (isAllowedTarget && inputType !== 'password' && inputType !== 'email' && inputType !== 'number') {
+          const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+          if (nativeInputValueSetter) {
+            nativeInputValueSetter.call(activeEl, code);
+            activeEl.dispatchEvent(new Event('input', { bubbles: true }));
+            activeEl.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         }
       }
     });
@@ -251,36 +257,26 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
           updated_at: new Date().toISOString()
         }, { merge: true });
 
-        // 3. Log a record in payments_subscription
-        await dbService.add('payments_subscription', {
+        // 3. Log a record in payments_subscription directly to Firestore (never pollute Admin localStorage or customer expenses)
+        await setDoc(doc(collection(db, 'payments_subscription')), {
           user_id: targetUserId,
           user_email: targetUserEmail,
           amount: req.amount,
           billing_cycle: req.billing_cycle || 'monthly',
           payment_method: 'upi',
           date: new Date().toISOString(),
-          status: 'success'
-        }, { offlineMode: false, userId: targetUserId });
-
-        // Add expense record
-        await dbService.add('expenses', {
-          description: `InvoCentric Pro Subscription (${req.billing_cycle === 'yearly' ? 'Yearly' : 'Monthly'})`,
-          amount: req.amount,
-          category: 'Office Supplies',
-          date: new Date().toISOString(),
-          payment_method: 'UPI',
-          user_id: targetUserId,
+          status: 'success',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId });
+        });
 
-        // 4. Push a real-time notification to the user
-        await dbService.add('notifications', {
+        // 4. Push a real-time notification directly to Firestore for the user
+        await setDoc(doc(collection(db, 'notifications')), {
           user_id: targetUserId,
           text: `🎉 Pro Plan Activated! Your UPI Reference ${targetUpiIdRef} of ₹${req.amount} was verified successfully by Shekh Mahammad Noman. Thank you!`,
           read: false,
           category: 'other',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId });
+        });
       }
 
       // 5. Trigger backend automatic receipt dispatch
@@ -338,13 +334,13 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
           subscription_status: 'rejected'
         });
 
-        await dbService.add('notifications', {
+        await setDoc(doc(collection(db, 'notifications')), {
           user_id: targetUserId,
           text: `⚠️ UPI Verification Failed: Reference ${targetUpiIdRef} could not be matched with our SBI account. Please try again with correct details.`,
           read: false,
           category: 'other',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId });
+        }).catch(() => {});
       }
 
       setAdminToast("Request Rejected Successfully");
@@ -482,20 +478,19 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('open_notifications', handleToggleNotifications);
   }, []);
 
-  // Real-time Presence Heartbeat
+  // Real-time Presence Heartbeat (throttled to 5 min to preserve Firestore write quota)
   useEffect(() => {
     if (!user || user.uid === 'offline_guest') return;
 
     let lastUpdated = 0;
-    const HEARTBEAT_INTERVAL = 60000; // 60 seconds
+    const HEARTBEAT_INTERVAL = 5 * 60 * 1000; // 5 minutes
 
     const updatePresence = async () => {
-      // Don't update if document is hidden (user switched tabs / locked screen)
-      if (document.hidden) return;
+      if (document.hidden || !navigator.onLine) return;
+      if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
 
       const now = Date.now();
-      // Enforce throttling to prevent double/multiple updates
-      if (now - lastUpdated < HEARTBEAT_INTERVAL - 5000) return;
+      if (now - lastUpdated < HEARTBEAT_INTERVAL - 10000) return;
 
       try {
         const userRef = doc(db, 'users', user.uid);
@@ -634,10 +629,10 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
       // 1. Save to local storage cache immediately
       saveStoredUserProfile(user.uid, updatedProfile);
 
-      // 2. Save to Firestore if we are online
-      if (!isOfflineMode && navigator.onLine) {
+      // 2. Save sanitized payload to Firestore if we are online
+      if (!isOfflineMode && navigator.onLine && auth.currentUser) {
         const userDocRef = doc(db, 'users', user.uid);
-        await setDoc(userDocRef, updatedProfile, { merge: true });
+        await setDoc(userDocRef, sanitizeFirestorePayload(updatedProfile), { merge: true });
       }
 
       setShowProfileSuccessToast(true);
@@ -1694,13 +1689,17 @@ function AndroidBackHandler() {
   const navigate = useNavigate();
   const location = useLocation();
   const lastBackPressRef = useRef<number>(0);
+  const pathRef = useRef(location.pathname);
   const [exitToast, setExitToast] = useState(false);
 
   useEffect(() => {
+    pathRef.current = location.pathname;
+  }, [location.pathname]);
+
+  useEffect(() => {
     const handleBackPressed = (e?: Event) => {
-      // 1. Check if any open modal, dialog, dropdown, or drawer exists in DOM
-      const openDialog = document.querySelector('[role="dialog"]') || 
-                         document.querySelector('.fixed.inset-0:not(.pointer-events-none)');
+      // 1. Check only genuine open dialogs/modals (avoid catching loading overlays/toasts)
+      const openDialog = document.querySelector('[role="dialog"]');
       
       if (openDialog) {
         const closeBtn = openDialog.querySelector('button[aria-label="Close"], button[title*="Close"], button.close, [data-modal-close]') as HTMLElement | null;
@@ -1723,7 +1722,7 @@ function AndroidBackHandler() {
       }
 
       // 3. Check current route pathname
-      const currentPath = location.pathname;
+      const currentPath = pathRef.current;
       const isRootRoute = currentPath === '/' || currentPath === '/dashboard';
 
       if (!isRootRoute) {
@@ -1756,25 +1755,68 @@ function AndroidBackHandler() {
 
     window.addEventListener('android-back-pressed', handleBackPressed);
 
-    // Register Capacitor backButton listener if native plugin is present
+    // Register Capacitor backButton listener ONCE and cleanly remove on unmount
+    let listenerHandle: any = null;
+    let cancelled = false;
     if (typeof window !== 'undefined' && (window as any).Capacitor?.Plugins?.App?.addListener) {
       try {
-        (window as any).Capacitor.Plugins.App.addListener('backButton', () => {
+        Promise.resolve((window as any).Capacitor.Plugins.App.addListener('backButton', () => {
           handleBackPressed();
-        });
+        })).then((handle) => {
+          if (cancelled && handle?.remove) {
+            handle.remove();
+          } else {
+            listenerHandle = handle;
+          }
+        }).catch(() => {});
       } catch (_) {}
     }
 
     return () => {
+      cancelled = true;
       window.removeEventListener('android-back-pressed', handleBackPressed);
+      if (listenerHandle?.remove) {
+        try { listenerHandle.remove(); } catch (_) {}
+      }
     };
-  }, [location.pathname, navigate]);
+  }, [navigate]);
 
   if (!exitToast) return null;
 
   return (
     <div className="fixed bottom-14 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white text-xs font-semibold px-4 py-2 rounded-full shadow-2xl border border-slate-700 pointer-events-none animate-fadeIn">
       Press back again to exit InvoCentric
+    </div>
+  );
+}
+
+function ImpersonationBanner() {
+  const { isImpersonating, impersonatedUser, stopImpersonation } = useAuth();
+  const navigate = useNavigate();
+
+  if (!isImpersonating) return null;
+
+  return (
+    <div className="fixed top-0 left-0 right-0 z-[9999999] bg-gradient-to-r from-amber-500 via-amber-600 to-orange-600 text-slate-950 font-bold px-4 py-2 flex items-center justify-between text-xs shadow-xl backdrop-blur-md border-b border-amber-400/40 select-none print:hidden">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <span className="w-2.5 h-2.5 rounded-full bg-slate-950 animate-ping shrink-0" />
+        <span className="truncate">
+          🔒 <strong>Impersonation Active:</strong> Viewing app as{' '}
+          <span className="underline decoration-slate-900 font-extrabold">{impersonatedUser?.name || impersonatedUser?.business || impersonatedUser?.email}</span>{' '}
+          ({impersonatedUser?.email})
+        </span>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          onClick={() => {
+            stopImpersonation();
+            navigate('/admin?tab=users');
+          }}
+          className="bg-slate-950 hover:bg-slate-900 text-amber-400 hover:text-amber-300 px-3 py-1 rounded-lg text-xs font-black uppercase tracking-wider transition-all shadow-md active:scale-95 cursor-pointer"
+        >
+          Exit & Return to Admin
+        </button>
+      </div>
     </div>
   );
 }
@@ -1830,37 +1872,6 @@ export default function App() {
     navigator.userAgent.includes('Electron')
   );
   const AppRouter = isDesktopApp ? HashRouter : BrowserRouter;
-
-function ImpersonationBanner() {
-  const { isImpersonating, impersonatedUser, stopImpersonation } = useAuth();
-  const navigate = useNavigate();
-
-  if (!isImpersonating) return null;
-
-  return (
-    <div className="fixed top-0 left-0 right-0 z-[9999999] bg-gradient-to-r from-amber-500 via-amber-600 to-orange-600 text-slate-950 font-bold px-4 py-2 flex items-center justify-between text-xs shadow-xl backdrop-blur-md border-b border-amber-400/40 select-none print:hidden">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <span className="w-2.5 h-2.5 rounded-full bg-slate-950 animate-ping shrink-0" />
-        <span className="truncate">
-          🔒 <strong>Impersonation Active:</strong> Viewing app as{' '}
-          <span className="underline decoration-slate-900 font-extrabold">{impersonatedUser?.name || impersonatedUser?.business || impersonatedUser?.email}</span>{' '}
-          ({impersonatedUser?.email})
-        </span>
-      </div>
-      <div className="flex items-center gap-2 shrink-0">
-        <button
-          onClick={() => {
-            stopImpersonation();
-            navigate('/admin?tab=users');
-          }}
-          className="bg-slate-950 hover:bg-slate-900 text-amber-400 hover:text-amber-300 px-3 py-1 rounded-lg text-xs font-black uppercase tracking-wider transition-all shadow-md active:scale-95 cursor-pointer"
-        >
-          Exit & Return to Admin
-        </button>
-      </div>
-    </div>
-  );
-}
 
   return (
     <StorageModeProvider>

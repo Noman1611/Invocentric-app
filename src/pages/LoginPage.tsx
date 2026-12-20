@@ -230,6 +230,7 @@ export default function LoginPage({ defaultMode }: LoginPageProps) {
       const sessionRef = doc(db, 'app_auth_sessions', activeSid);
       await setDoc(sessionRef, {
         ...payload,
+        expires: Date.now() + 10 * 60 * 1000,
         completedAt: Date.now()
       });
     } catch (fsErr) {

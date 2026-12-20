@@ -95,13 +95,11 @@ export default function SettingsPage() {
   const setActiveTab = (tab: string) => {
     if (tab === 'admin') {
       const isHardcodedAdmin = user?.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-      const hasOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-      const isAdm = isAdmin || isHardcodedAdmin || hasOverride || (user as any)?.role === 'owner' || (user as any)?.role === 'admin' || (user as any)?.is_admin === true;
+      const isAdm = isAdmin || isHardcodedAdmin || (user as any)?.role === 'owner' || (user as any)?.role === 'admin' || (user as any)?.is_admin === true;
       if (isAdm) {
         navigate('/admin');
       } else {
-        setAdminPinInput('');
-        setAdminPinError(null);
+        setAdminPinError('Admin access is restricted to authorized administrator accounts.');
         setShowAdminPinModal(true);
       }
       return;
@@ -112,14 +110,7 @@ export default function SettingsPage() {
 
   const handleVerifyAdminPin = (e: React.FormEvent) => {
     e.preventDefault();
-    const pin = adminPinInput.trim();
-    if (pin === '2026' || pin === 'admin2026' || pin === 'invocentric2026') {
-      localStorage.setItem('invocentric_admin_override', 'true');
-      setShowAdminPinModal(false);
-      navigate('/admin');
-    } else {
-      setAdminPinError('Invalid Admin Passcode. Please enter the correct PIN (2026).');
-    }
+    setShowAdminPinModal(false);
   };
 
   const handleMobileBack = () => {
@@ -782,7 +773,7 @@ export default function SettingsPage() {
       keysToErase.forEach(key => localStorage.removeItem(key));
       alert("Your account and all associated data have been permanently deleted.");
       await logout();
-      window.location.href = '/';
+      navigate('/login', { replace: true });
     } catch (err: any) {
       console.error("Error during account deletion:", err);
       alert("Failed to delete account. Please check your internet connection and try again.");
@@ -3179,39 +3170,15 @@ export default function SettingsPage() {
 
             <form onSubmit={handleVerifyAdminPin} className="mt-4 space-y-3.5">
               <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                Enter your Admin Passcode to open the Master Administration &amp; Real-time User Monitoring Panel.
+                Admin Panel access is strictly restricted to verified administrator accounts. Please sign in with an authorized admin account.
               </p>
-              
-              <div>
-                <input
-                  type="password"
-                  autoFocus
-                  placeholder="Enter Passcode (e.g. 2026)"
-                  value={adminPinInput}
-                  onChange={(e) => {
-                    setAdminPinInput(e.target.value);
-                    setAdminPinError(null);
-                  }}
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-center text-lg font-black tracking-widest text-slate-900 focus:outline-none focus:border-emerald-600"
-                />
-                {adminPinError && (
-                  <p className="text-xs text-rose-600 font-bold mt-1.5 text-center">{adminPinError}</p>
-                )}
-              </div>
 
               <div className="flex gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowAdminPinModal(false)}
-                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
                 <button
                   type="submit"
                   className="flex-1 py-2.5 bg-[#073E36] hover:bg-[#0d4f45] text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
                 >
-                  Unlock Admin
+                  Close
                 </button>
               </div>
             </form>

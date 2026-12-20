@@ -52,10 +52,12 @@ export interface FirestoreErrorInfo {
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
   const errMessage = error instanceof Error ? error.message : String(error);
-  const isQuotaError = 
-    errMessage.toLowerCase().includes('quota') || 
-    errMessage.toLowerCase().includes('resource-exhausted') || 
-    errMessage.toLowerCase().includes('resource_exhausted');
+  const errCode = typeof error === 'object' && error !== null ? String((error as any).code || '') : '';
+  const isQuotaError =
+    errCode === 'resource-exhausted' ||
+    errMessage.toLowerCase().includes('resource-exhausted') ||
+    errMessage.toLowerCase().includes('resource_exhausted') ||
+    errMessage.toLowerCase().includes('firestore quota');
 
   if (isQuotaError) {
     try {

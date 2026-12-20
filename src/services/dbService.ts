@@ -116,12 +116,54 @@ function saveToLocalCache(collectionName: string, userId: string, record: any) {
     });
     setSecureStorage(delKey, filteredDels);
 
-    // Keep localDbEngine in sync for Desktop Electron JSON files & in-memory cache
-    localDbEngine.saveItem(collectionName, record).catch(() => { });
+    // Only mirror into global localDbEngine when running on Desktop Electron (prevents duplicate localStorage bloat & cross-user leaks on web/Android)
+    if (typeof window !== 'undefined' && Boolean((window as any).electronAPI?.isElectron)) {
+      localDbEngine.saveItem(collectionName, record).catch(() => { });
+    }
 
     notifyLocalChange(collectionName, userId, record.id);
   } catch (err) {
     console.warn(`[dbService] Failed to save ${collectionName} to local cache:`, err);
+  }
+}
+
+function markLocalRecordSynced(collectionName: string, userId: string, recordId: string, writeUpdatedAt: string) {
+  if (!userId || !recordId) return;
+  try {
+    // Only dequeue from offline_upserts if no newer edit happened after this write started
+    const upsertsKey = `offline_upserts_${userId}`;
+    const freshUpserts = getSecureStorage(upsertsKey, []);
+    const filtered = (Array.isArray(freshUpserts) ? freshUpserts : []).filter((u: any) => {
+      if (!(u.collection === collectionName && u.item?.id === recordId)) return true;
+      const queuedTime = u.item?.updated_at ? new Date(u.item.updated_at).getTime() : 0;
+      const writeTime = new Date(writeUpdatedAt).getTime();
+      return queuedTime > writeTime;
+    });
+    setSecureStorage(upsertsKey, filtered, true);
+
+    // Clear _sync_status so deletions from other devices won't resurrect this record
+    const cacheKey = `offline_${collectionName}_${userId}`;
+    const list = getSecureStorage(cacheKey, []);
+    if (Array.isArray(list)) {
+      let changed = false;
+      const updated = list.map((item: any) => {
+        if (item && item.id === recordId && item._sync_status === 'saved_locally') {
+          const itemTime = item.updated_at ? new Date(item.updated_at).getTime() : 0;
+          if (itemTime <= new Date(writeUpdatedAt).getTime()) {
+            changed = true;
+            const copy = { ...item };
+            delete copy._sync_status;
+            return copy;
+          }
+        }
+        return item;
+      });
+      if (changed) {
+        setSecureStorage(cacheKey, updated, true);
+      }
+    }
+  } catch (err) {
+    console.warn(`[dbService] Failed to mark ${collectionName}/${recordId} synced:`, err);
   }
 }
 
@@ -199,8 +241,10 @@ function removeFromLocalCache(collectionName: string, userId: string, docId: str
       saveToLocalCache('recycle_bin', userId, recycleItem);
     }
 
-    // Call localDbEngine deleteItem
-    localDbEngine.deleteItem(collectionName, docId, permanent).catch(() => { });
+    // Mirror delete only on Desktop Electron; pass permanent=true because removeFromLocalCache already manages recycle_bin
+    if (typeof window !== 'undefined' && Boolean((window as any).electronAPI?.isElectron)) {
+      localDbEngine.deleteItem(collectionName, docId, true).catch(() => { });
+    }
 
     notifyLocalChange(collectionName, userId, docId);
   } catch (err) {
@@ -422,11 +466,8 @@ export const dbService = {
           };
           await withTimeout(setDoc(doc(db, collectionName, docId), payload, { merge: true }), 10000, 'Cloud write timeout');
 
-          // Cloud write succeeded: dequeue from offline_upserts (fresh queue read)
-          const upsertsKey = `offline_upserts_${userId}`;
-          const freshUpserts = getSecureStorage(upsertsKey, []);
-          const filtered = freshUpserts.filter((u: any) => !(u.collection === collectionName && u.item?.id === docId));
-          setSecureStorage(upsertsKey, filtered);
+          // Cloud write succeeded: safely dequeue & clear _sync_status
+          markLocalRecordSynced(collectionName, userId, docId, nowIso);
         } catch (cloudErr: any) {
           console.warn(`[dbService] Cloud write deferred for ${collectionName}/${docId} (${cloudErr?.message || cloudErr}). Saved locally in offline queue.`);
         }
@@ -476,11 +517,8 @@ export const dbService = {
           };
           await withTimeout(setDoc(docRef, payload, { merge: true }), 10000, 'Cloud update timeout');
 
-          // Dequeue from offline upserts if sync succeeded (fresh queue read)
-          const upsertsKey = `offline_upserts_${userId}`;
-          const freshUpserts = getSecureStorage(upsertsKey, []);
-          const filtered = freshUpserts.filter((u: any) => !(u.collection === collectionName && u.item?.id === docId));
-          setSecureStorage(upsertsKey, filtered);
+          // Dequeue from offline upserts & clear _sync_status safely
+          markLocalRecordSynced(collectionName, userId, docId, nowIso);
         } catch (cloudErr: any) {
           console.warn(`[dbService] Cloud update deferred for ${collectionName}/${docId} (${cloudErr?.message || cloudErr}). Saved locally in offline queue.`);
         }
@@ -638,6 +676,11 @@ export const dbService = {
         }
 
         await deleteDoc(doc(db, 'recycle_bin', recycleBinDocId));
+
+        // Clear recycle_bin deletion queue entry after confirmed cloud deletion
+        const delKey = `offline_deletions_${userId}`;
+        const freshDels = getSecureStorage(delKey, []);
+        setSecureStorage(delKey, (Array.isArray(freshDels) ? freshDels : []).filter((d: any) => !(d.collection === 'recycle_bin' && d.id === recycleBinDocId)), true);
       } catch (cloudErr) {
         console.warn("Could not sync restored item to cloud:", cloudErr);
       }
@@ -686,6 +729,7 @@ export const dbService = {
       const upsertsKey = `offline_upserts_${userId}`;
       const upserts = getSecureStorage(upsertsKey, []);
       const syncedUpsertKeys = new Set<string>();
+      const collectionsUpdated = new Set<string>();
 
       for (const entry of upserts) {
         if (!entry.collection || !entry.item || !entry.item.id) continue;
@@ -700,8 +744,9 @@ export const dbService = {
           delete cleanItem._sync_status;
           delete cleanItem._local_only;
 
-          await setDoc(docRef, cleanItem, { merge: true });
-          syncedUpsertKeys.add(`${entry.collection}_${entry.item.id}`);
+          await withTimeout(setDoc(docRef, cleanItem, { merge: true }), 8000, 'Offline sync write timeout');
+          syncedUpsertKeys.add(`${entry.collection}::${entry.item.id}`);
+          collectionsUpdated.add(entry.collection);
           processedCount++;
         } catch (err: any) {
           console.warn(`[syncOfflineData] Failed to sync ${entry.collection}/${entry.item.id}:`, err?.message);
@@ -712,9 +757,27 @@ export const dbService = {
       if (syncedUpsertKeys.size > 0) {
         const latestUpserts = getSecureStorage(upsertsKey, []);
         const remainingUpserts = latestUpserts.filter(
-          (u: any) => !syncedUpsertKeys.has(`${u.collection}_${u.item?.id}`)
+          (u: any) => !syncedUpsertKeys.has(`${u.collection}::${u.item?.id}`)
         );
-        setSecureStorage(upsertsKey, remainingUpserts);
+        setSecureStorage(upsertsKey, remainingUpserts, true);
+
+        // Clear _sync_status on synced records inside collection caches
+        collectionsUpdated.forEach((col) => {
+          const cacheKey = `offline_${col}_${userId}`;
+          const list = getSecureStorage(cacheKey, []);
+          if (!Array.isArray(list)) return;
+          let changed = false;
+          const updated = list.map((item: any) => {
+            if (item && syncedUpsertKeys.has(`${col}::${item.id}`) && item._sync_status === 'saved_locally') {
+              changed = true;
+              const copy = { ...item };
+              delete copy._sync_status;
+              return copy;
+            }
+            return item;
+          });
+          if (changed) setSecureStorage(cacheKey, updated, true);
+        });
       }
 
       const delKey = `offline_deletions_${userId}`;
@@ -724,7 +787,7 @@ export const dbService = {
       for (const entry of dels) {
         if (!entry.collection || !entry.id) continue;
         try {
-          await deleteDoc(doc(db, entry.collection, entry.id));
+          await withTimeout(deleteDoc(doc(db, entry.collection, entry.id)), 8000, 'Offline sync delete timeout');
           syncedDelKeys.add(`${entry.collection}_${entry.id}`);
           processedCount++;
         } catch (err: any) {

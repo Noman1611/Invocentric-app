@@ -25,6 +25,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var import_express = __toESM(require("express"), 1);
 var import_path = __toESM(require("path"), 1);
 var import_fs = __toESM(require("fs"), 1);
+var import_os = __toESM(require("os"), 1);
 var import_nodemailer = __toESM(require("nodemailer"), 1);
 var import_crypto = __toESM(require("crypto"), 1);
 var import_dotenv = __toESM(require("dotenv"), 1);
@@ -100,7 +101,8 @@ app.use((0, import_helmet.default)({
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
       imgSrc: ["'self'", "data:", "https:", "https://*.google-analytics.com"],
-      connectSrc: ["'self'", "https://*.googleapis.com", "https://*.firebaseapp.com", "https://*.cloudfunctions.net", "https://*.google-analytics.com"],
+      connectSrc: ["'self'", "https://invocentric.in", "https://*.googleapis.com", "https://*.firebaseapp.com", "https://*.cloudfunctions.net", "https://*.google-analytics.com"],
+      frameSrc: ["'self'", "https://*.firebaseapp.com", "https://accounts.google.com"],
       frameAncestors: ["'none'"]
     }
   } : false,
@@ -236,26 +238,6 @@ async function checkAuth(req, res, next) {
         return next();
       }
     }
-    try {
-      const parts = token.split(".");
-      if (parts.length === 3) {
-        const payload = JSON.parse(Buffer.from(parts[1], "base64").toString("utf8"));
-        if (payload && (payload.email || payload.user_id || payload.sub)) {
-          const nowSec = Math.floor(Date.now() / 1e3);
-          if (!payload.exp || payload.exp > nowSec - 86400) {
-            req.user = {
-              uid: payload.user_id || payload.sub || payload.uid,
-              email: payload.email || "",
-              emailVerified: Boolean(payload.email_verified),
-              displayName: payload.name || "",
-              idToken: token
-            };
-            return next();
-          }
-        }
-      }
-    } catch (_) {
-    }
     return res.status(401).json({ error: "UNAUTHORIZED: Session expired or invalid signature token." });
   } catch (error) {
     console.error("Token Auth Validation Error:", error);
@@ -264,17 +246,36 @@ async function checkAuth(req, res, next) {
 }
 app.use(import_express.default.json({ limit: "10mb" }));
 app.use(import_express.default.urlencoded({ limit: "10mb", extended: true }));
+function stripDangerousKeys(obj, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 5) return;
+  delete obj["__proto__"];
+  delete obj["constructor"];
+  delete obj["prototype"];
+  if (Array.isArray(obj)) {
+    for (const item of obj) stripDangerousKeys(item, depth + 1);
+  } else {
+    for (const key of Object.keys(obj)) {
+      stripDangerousKeys(obj[key], depth + 1);
+    }
+  }
+}
+function escapeHtml(val) {
+  return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function isFirebaseIdToken(token) {
+  if (!token || typeof token !== "string") return false;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(base64UrlDecode(parts[1]));
+    return typeof payload.iss === "string" && payload.iss.startsWith("https://securetoken.google.com/");
+  } catch {
+    return false;
+  }
+}
 app.use((req, res, next) => {
-  if (req.body && typeof req.body === "object") {
-    delete req.body["__proto__"];
-    delete req.body["constructor"];
-    delete req.body["prototype"];
-  }
-  if (req.query && typeof req.query === "object") {
-    delete req.query["__proto__"];
-    delete req.query["constructor"];
-    delete req.query["prototype"];
-  }
+  stripDangerousKeys(req.body);
+  stripDangerousKeys(req.query);
   next();
 });
 app.use("/api/auth/", authEmailLimiter);
@@ -371,8 +372,13 @@ function generateCorrelationId() {
 }
 app.post("/api/send-email", authEmailLimiter, checkAuth, async (req, res) => {
   const { to, subject, html, attachments, emailType, recipientName, businessName, deliveryMode } = req.body;
+  const callerEmail = String(req.user?.email || "").trim().toLowerCase();
+  const isAdminCaller = callerEmail === "nomanshaikh1999@gmail.com";
   if (typeof to !== "string" || !to.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
     return res.status(400).json({ error: "INVALID_INPUT", message: "A valid recipient email address is required." });
+  }
+  if (!isAdminCaller && to.trim().toLowerCase() !== callerEmail) {
+    return res.status(403).json({ error: "FORBIDDEN", message: "Non-admin users can only send backup emails to their own verified email address." });
   }
   if (typeof subject !== "string" || !subject.trim() || subject.length > 250) {
     return res.status(400).json({ error: "INVALID_INPUT", message: "Subject must be a valid string under 250 characters." });
@@ -510,7 +516,10 @@ function generateOtpEmailTemplate(data) {
 </body>
 </html>`;
 }
-var OTP_SECRET = process.env.VITE_ENCRYPTION_KEY || process.env.FIREBASE_API_KEY || "invocentric-otp-secure-key-2026";
+var OTP_SECRET = process.env.OTP_SECRET || process.env.JWT_SECRET || process.env.ENCRYPTION_KEY || import_crypto.default.randomBytes(32).toString("hex");
+if (isProd && !process.env.OTP_SECRET && !process.env.JWT_SECRET && !process.env.ENCRYPTION_KEY) {
+  console.warn("[SECURITY WARNING] OTP_SECRET/JWT_SECRET env var not set; using ephemeral random secret (OTPs will invalidate across restarts/instances).");
+}
 function generateOtpToken(email, otp, expires) {
   const cleanEmail = email.trim().toLowerCase();
   const cleanOtp = otp.trim();
@@ -601,12 +610,19 @@ This code is valid for 10 minutes. Do not share this with anyone.
       otpToken
     });
   } else {
-    console.log(`[Development OTP Fallback] Email: ${email}, OTP: ${otp}`);
-    return res.json({
-      success: true,
-      message: "OTP generated successfully!",
-      devOtp: otp,
-      otpToken
+    if (!isProd) {
+      console.log(`[Development OTP Fallback] Email: ${email}, OTP: ${otp}`);
+      return res.json({
+        success: true,
+        message: "OTP generated (development mode).",
+        devOtp: otp,
+        otpToken
+      });
+    }
+    console.error(`[OTP Dispatch Failed] Email delivery failed for ${email}:`, result.error);
+    return res.status(503).json({
+      success: false,
+      error: "Failed to send verification code email. Please try again later."
     });
   }
 });
@@ -739,8 +755,14 @@ app.get("/api/auth/mobile-session", async (req, res) => {
   }
   return res.json({ status: "not_found" });
 });
-var usersDbPath = import_path.default.resolve(process.cwd(), "users_db.json");
-var PASSWORD_PEPPER = process.env.VITE_ENCRYPTION_KEY || process.env.FIREBASE_API_KEY || "invocentric-secure-pepper-2026";
+var usersDbPath = process.env.VERCEL === "1" ? import_path.default.join(import_os.default.tmpdir(), "users_db.json") : import_path.default.resolve(process.cwd(), "users_db.json");
+var PASSWORD_PEPPER = process.env.PASSWORD_PEPPER || process.env.JWT_SECRET || process.env.ENCRYPTION_KEY || import_crypto.default.randomBytes(32).toString("hex");
+if (isProd && !process.env.PASSWORD_PEPPER && !process.env.JWT_SECRET) {
+  console.warn("[SECURITY WARNING] PASSWORD_PEPPER/JWT_SECRET env var not set; using ephemeral random pepper.");
+}
+if (process.env.VERCEL === "1") {
+  console.warn("[STORAGE WARNING] Running on Vercel ephemeral filesystem; users_db.json will not persist permanently across cold starts.");
+}
 function hashPassword(password) {
   return import_crypto.default.createHmac("sha256", PASSWORD_PEPPER).update(password.trim()).digest("hex");
 }
@@ -778,7 +800,10 @@ function saveUsersDb(db) {
     console.error("Error writing users db:", e);
   }
 }
-var JWT_SECRET = process.env.JWT_SECRET || process.env.VITE_ENCRYPTION_KEY || PASSWORD_PEPPER || "invocentric-jwt-secret-secure-2026";
+var JWT_SECRET = process.env.JWT_SECRET || process.env.ENCRYPTION_KEY || PASSWORD_PEPPER;
+if (isProd && !process.env.JWT_SECRET && !process.env.ENCRYPTION_KEY) {
+  console.warn("[SECURITY WARNING] JWT_SECRET env var not set; sessions will invalidate across restarts/cold starts.");
+}
 function base64UrlEncode(str) {
   return Buffer.from(str).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
@@ -850,10 +875,13 @@ async function verifyGoogleIdToken(idToken) {
     }
     const expectedClientId = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID;
     if (expectedClientId && expectedClientId !== "YOUR_WEB_CLIENT_ID.apps.googleusercontent.com") {
-      if (tokenInfo.aud !== expectedClientId) {
+      if (tokenInfo.aud !== expectedClientId && tokenInfo.azp !== expectedClientId) {
         console.warn(`[Google Auth Server] Audience mismatch. Got: ${tokenInfo.aud}, Expected: ${expectedClientId}`);
         return { valid: false, error: "Token audience does not match this application" };
       }
+    } else if (isProd) {
+      console.error("[Google Auth Server] GOOGLE_CLIENT_ID is not configured in production!");
+      return { valid: false, error: "Server OAuth client ID is not configured" };
     } else {
       if (!tokenInfo.aud || !tokenInfo.aud.endsWith(".apps.googleusercontent.com")) {
         return { valid: false, error: "Invalid token audience" };
@@ -1056,36 +1084,76 @@ app.post("/api/auth/register-password", async (req, res) => {
   if (!email || !password || !otp || typeof email !== "string" || typeof password !== "string" || email.length > 100 || password.length > 128) {
     return res.status(400).json({ error: "Email, password, and verification code are required." });
   }
+  if (password.trim().length < 6) {
+    return res.status(400).json({ error: "Password must be at least 6 characters long." });
+  }
   const key = email.trim().toLowerCase();
   const cleanOtp = String(otp).trim();
+  const clientIp = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").toString().split(",")[0].trim();
+  const emailTrack = getSecurityRecord(key);
+  const ipTrack = getSecurityRecord(clientIp);
+  if (emailTrack.lockedUntil > Date.now() || ipTrack.lockedUntil > Date.now()) {
+    const remainingMin = Math.ceil((Math.max(emailTrack.lockedUntil, ipTrack.lockedUntil) - Date.now()) / 6e4);
+    return res.status(429).json({ error: `Too many failed attempts. Security lockout active for ${remainingMin} minute(s).` });
+  }
+  let otpOk = false;
+  let otpErr = "OTP expired or invalid. Please request a new code.";
   if (otpToken && typeof otpToken === "string") {
     const verification = verifyOtpToken(key, cleanOtp, otpToken);
-    if (!verification.valid) {
-      return res.status(400).json({ error: verification.error || "OTP expired or invalid. Please request a new code." });
-    }
+    otpOk = verification.valid;
+    if (!otpOk) otpErr = verification.error || otpErr;
   } else {
     const record = emailOtpStore.get(key);
-    if (!record || record.expires < Date.now()) {
-      return res.status(400).json({ error: "OTP expired or invalid. Please request a new code." });
+    otpOk = Boolean(record && record.expires >= Date.now() && record.otp === cleanOtp);
+  }
+  if (!otpOk) {
+    emailTrack.failedAttempts += 1;
+    ipTrack.failedAttempts += 1;
+    if (emailTrack.failedAttempts >= 5 || ipTrack.failedAttempts >= 5) {
+      emailTrack.lockedUntil = Date.now() + 15 * 60 * 1e3;
+      ipTrack.lockedUntil = Date.now() + 15 * 60 * 1e3;
+      return res.status(429).json({ error: "Too many incorrect attempts. Account locked for 15 minutes." });
     }
-    if (record.otp !== cleanOtp) {
-      return res.status(400).json({ error: "Incorrect verification code. Please try again." });
-    }
+    return res.status(400).json({ error: otpErr });
   }
   const db = loadUsersDb();
+  if (db[key] && db[key].passwordHash) {
+    return res.status(409).json({ error: "An account with this email already exists. Please log in or reset your password." });
+  }
+  const existing = db[key] || {};
+  const uid = existing.uid || "user_" + key.replace(/[^a-zA-Z0-9]/g, "_");
+  const displayName = existing.displayName || existing.name || key.split("@")[0];
   db[key] = {
+    ...existing,
+    uid,
     email: key,
     passwordHash: hashPassword(password),
-    name: key.split("@")[0]
+    name: displayName,
+    displayName,
+    provider: existing.provider || "email",
+    plan: existing.plan || "free",
+    createdAt: existing.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+    lastLoginAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   saveUsersDb(db);
+  emailTrack.failedAttempts = 0;
+  emailTrack.lockedUntil = 0;
+  ipTrack.failedAttempts = 0;
   emailOtpStore.delete(key);
+  const sessionToken = createSessionJwt({
+    uid,
+    email: key,
+    displayName,
+    plan: db[key].plan || "free",
+    provider: "email"
+  });
   return res.json({
     success: true,
+    token: sessionToken,
     user: {
-      uid: "user_" + key.replace(/[^a-zA-Z0-9]/g, "_"),
+      uid,
       email: key,
-      displayName: key.split("@")[0],
+      displayName,
       emailVerified: true
     }
   });
@@ -1123,12 +1191,22 @@ app.post("/api/auth/login-password", (req, res) => {
   emailTrack.failedAttempts = 0;
   emailTrack.lockedUntil = 0;
   ipTrack.failedAttempts = 0;
+  const uid = userRecord.uid || "user_" + key.replace(/[^a-zA-Z0-9]/g, "_");
+  const displayName = userRecord.displayName || userRecord.name || key.split("@")[0];
+  const sessionToken = createSessionJwt({
+    uid,
+    email: key,
+    displayName,
+    plan: userRecord.plan || "free",
+    provider: userRecord.provider || "email"
+  });
   return res.json({
     success: true,
+    token: sessionToken,
     user: {
-      uid: "user_" + key.replace(/[^a-zA-Z0-9]/g, "_"),
+      uid,
       email: key,
-      displayName: userRecord.name || key.split("@")[0],
+      displayName,
       emailVerified: true
     }
   });
@@ -1138,36 +1216,70 @@ app.post("/api/auth/reset-password", async (req, res) => {
   if (!email || !password || !otp || typeof email !== "string" || typeof password !== "string" || email.length > 100 || password.length > 128) {
     return res.status(400).json({ error: "Email, new password, and verification code are required." });
   }
+  if (password.trim().length < 6) {
+    return res.status(400).json({ error: "Password must be at least 6 characters long." });
+  }
   const key = email.trim().toLowerCase();
   const cleanOtp = String(otp).trim();
+  const clientIp = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").toString().split(",")[0].trim();
+  const emailTrack = getSecurityRecord(key);
+  const ipTrack = getSecurityRecord(clientIp);
+  if (emailTrack.lockedUntil > Date.now() || ipTrack.lockedUntil > Date.now()) {
+    const remainingMin = Math.ceil((Math.max(emailTrack.lockedUntil, ipTrack.lockedUntil) - Date.now()) / 6e4);
+    return res.status(429).json({ error: `Too many failed attempts. Security lockout active for ${remainingMin} minute(s).` });
+  }
+  let otpOk = false;
+  let otpErr = "OTP expired or invalid. Please request a new code.";
   if (otpToken && typeof otpToken === "string") {
     const verification = verifyOtpToken(key, cleanOtp, otpToken);
-    if (!verification.valid) {
-      return res.status(400).json({ error: verification.error || "OTP expired or invalid. Please request a new code." });
-    }
+    otpOk = verification.valid;
+    if (!otpOk) otpErr = verification.error || otpErr;
   } else {
     const record = emailOtpStore.get(key);
-    if (!record || record.expires < Date.now()) {
-      return res.status(400).json({ error: "OTP expired or invalid. Please request a new code." });
+    otpOk = Boolean(record && record.expires >= Date.now() && record.otp === cleanOtp);
+  }
+  if (!otpOk) {
+    emailTrack.failedAttempts += 1;
+    ipTrack.failedAttempts += 1;
+    if (emailTrack.failedAttempts >= 5 || ipTrack.failedAttempts >= 5) {
+      emailTrack.lockedUntil = Date.now() + 15 * 60 * 1e3;
+      ipTrack.lockedUntil = Date.now() + 15 * 60 * 1e3;
+      return res.status(429).json({ error: "Too many incorrect attempts. Account locked for 15 minutes." });
     }
-    if (record.otp !== cleanOtp) {
-      return res.status(400).json({ error: "Incorrect verification code. Please try again." });
-    }
+    return res.status(400).json({ error: otpErr });
   }
   const db = loadUsersDb();
+  const existing = db[key] || {};
+  const uid = existing.uid || "user_" + key.replace(/[^a-zA-Z0-9]/g, "_");
+  const displayName = existing.displayName || existing.name || key.split("@")[0];
   db[key] = {
+    ...existing,
+    uid,
     email: key,
     passwordHash: hashPassword(password),
-    name: key.split("@")[0]
+    name: displayName,
+    displayName,
+    lastLoginAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   saveUsersDb(db);
+  emailTrack.failedAttempts = 0;
+  emailTrack.lockedUntil = 0;
+  ipTrack.failedAttempts = 0;
   emailOtpStore.delete(key);
+  const sessionToken = createSessionJwt({
+    uid,
+    email: key,
+    displayName,
+    plan: db[key].plan || "free",
+    provider: db[key].provider || "email"
+  });
   return res.json({
     success: true,
+    token: sessionToken,
     user: {
-      uid: "user_" + key.replace(/[^a-zA-Z0-9]/g, "_"),
+      uid,
       email: key,
-      displayName: db[key].name,
+      displayName,
       emailVerified: true
     }
   });
@@ -1198,8 +1310,8 @@ function isQuotaOrRateLimitError(error) {
 }
 async function generateContentWithRetry(aiInstance, params, maxRetries = 3) {
   let lastError = null;
-  const initialModel = params.model || "gemini-3.6-flash";
-  const candidateModels = [initialModel, "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-2.5-pro", "gemini-1.5-flash"];
+  const initialModel = params.model || "gemini-2.5-flash";
+  const candidateModels = [initialModel, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"];
   const modelsToTry = Array.from(new Set(candidateModels));
   for (const model of modelsToTry) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -1245,7 +1357,7 @@ async function fetchUserDoc(uid, idToken) {
   const headers = {
     "Content-Type": "application/json"
   };
-  if (idToken) {
+  if (idToken && isFirebaseIdToken(idToken)) {
     headers["Authorization"] = `Bearer ${idToken}`;
   }
   try {
@@ -1296,8 +1408,8 @@ app.post("/api/extract-invoice", checkAuth, async (req, res) => {
   if (!allowedMimeTypes.includes(mimeType.toLowerCase())) {
     return res.status(400).json({ error: "INVALID_INPUT", message: "Unsupported file type. Only JPEG, PNG, WEBP, GIF, and PDF are supported." });
   }
-  if (base64Image.length > 2e7) {
-    return res.status(413).json({ error: "INVALID_INPUT", message: "File payload exceeds size limit (max 15MB)." });
+  if (base64Image.length > 1e7) {
+    return res.status(413).json({ error: "INVALID_INPUT", message: "File payload exceeds size limit (max 7.5MB image)." });
   }
   try {
     const isPro = await isUserPro(req.user.uid, req.user.email, req.user.idToken);
@@ -1349,7 +1461,7 @@ Carefully examine the entire invoice/bill image or document and extract ALL info
 
 Make sure EVERY item present in the bill is included in the items list, and all amounts, quantities, and rates match the bill exactly. Output must be strictly valid JSON according to the schema.`;
     const response = await generateContentWithRetry(aiInstance, {
-      model: "gemini-3.6-flash",
+      model: "gemini-2.5-flash",
       contents: [{
         role: "user",
         parts: [
@@ -1443,8 +1555,8 @@ app.post("/api/extract-product", checkAuth, async (req, res) => {
   if (!allowedMimeTypes.includes(mimeType.toLowerCase())) {
     return res.status(400).json({ error: "INVALID_INPUT", message: "Unsupported file type. Only JPEG, PNG, WEBP, and GIF are supported." });
   }
-  if (base64Image.length > 2e7) {
-    return res.status(413).json({ error: "INVALID_INPUT", message: "File payload exceeds size limit (max 15MB)." });
+  if (base64Image.length > 1e7) {
+    return res.status(413).json({ error: "INVALID_INPUT", message: "File payload exceeds size limit (max 7.5MB image)." });
   }
   try {
     const aiInstance = getAI();
@@ -1469,7 +1581,7 @@ Extract:
 17. description: Short, clear description of the product and its features.
 Ensure the response is valid JSON matching the schema.`;
     const response = await generateContentWithRetry(aiInstance, {
-      model: "gemini-3.6-flash",
+      model: "gemini-2.5-flash",
       contents: [{
         role: "user",
         parts: [
@@ -1541,7 +1653,7 @@ app.post("/api/parse-contact", checkAuth, async (req, res) => {
     const aiInstance = getAI();
     const prompt = "Extract contact information from this transcript. Return data for name, phone, company_name, email, address, and gst_number. Return empty strings for any missing fields.";
     const response = await generateContentWithRetry(aiInstance, {
-      model: "gemini-3.6-flash",
+      model: "gemini-2.5-flash",
       contents: [{
         role: "user",
         parts: [{ text: text + "\n\n" + prompt }]
@@ -1758,25 +1870,25 @@ Admin Panel: https://invocentric.in/admin`;
             <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 8px 0; color: #64748b; font-weight: 500;">User Account:</td>
-                <td style="padding: 8px 0; color: #0f172a; font-weight: 700; text-align: right;">${user.email}</td>
+                <td style="padding: 8px 0; color: #0f172a; font-weight: 700; text-align: right;">${escapeHtml(user.email)}</td>
               </tr>
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 8px 0; color: #64748b; font-weight: 500;">Plan Cycle:</td>
-                <td style="padding: 8px 0; color: #0f172a; font-weight: 700; text-align: right; text-transform: uppercase;">${billingCycle}</td>
+                <td style="padding: 8px 0; color: #0f172a; font-weight: 700; text-align: right; text-transform: uppercase;">${escapeHtml(billingCycle)}</td>
               </tr>
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 8px 0; color: #64748b; font-weight: 500;">Amount Due:</td>
-                <td style="padding: 8px 0; color: #10b981; font-weight: 800; text-align: right;">\u20B9${amount}</td>
+                <td style="padding: 8px 0; color: #10b981; font-weight: 800; text-align: right;">\u20B9${escapeHtml(amount)}</td>
               </tr>
               <tr>
                 <td style="padding: 8px 0; color: #64748b; font-weight: 500;">UTR / UPI ID Ref No:</td>
-                <td style="padding: 8px 0; color: #166534; font-family: monospace; font-weight: 800; text-align: right; font-size: 14px;">${upiId}</td>
+                <td style="padding: 8px 0; color: #166534; font-family: monospace; font-weight: 800; text-align: right; font-size: 14px;">${escapeHtml(upiId)}</td>
               </tr>
             </table>
           </div>
           
           <p style="font-size: 13px; line-height: 1.6; color: #475569; margin-bottom: 24px;">
-            Please open your <strong>State Bank of India (SBI)</strong> account or check your SMS transactions to verify if \u20B9${amount} was received matching transaction reference <strong>${upiId}</strong>.
+            Please open your <strong>State Bank of India (SBI)</strong> account or check your SMS transactions to verify if \u20B9${escapeHtml(amount)} was received matching transaction reference <strong>${escapeHtml(upiId)}</strong>.
           </p>
           
           <div style="text-align: center;">
@@ -1858,7 +1970,7 @@ app.post("/api/subscription/approve-receipt", checkAuth, async (req, res) => {
     const idToken = req.user.idToken;
     const userDoc = await fetchUserDoc(userId, idToken);
     const userName = userDoc?.fields?.display_name?.stringValue || userEmail.split("@")[0];
-    const receiptNo = `INV-2026-${Math.floor(1e5 + Math.random() * 9e5)}`;
+    const receiptNo = `INV-${(/* @__PURE__ */ new Date()).getFullYear()}-${import_crypto.default.randomInt(1e5, 1e6)}`;
     const dateStr = (/* @__PURE__ */ new Date()).toLocaleString("en-IN", {
       timeZone: "Asia/Kolkata",
       day: "2-digit",
@@ -1993,12 +2105,13 @@ app.post("/api/subscription/approve-receipt", checkAuth, async (req, res) => {
         created_at: { stringValue: (/* @__PURE__ */ new Date()).toISOString() }
       }
     };
+    const headers = {
+      "Content-Type": "application/json",
+      ...isFirebaseIdToken(idToken) ? { "Authorization": `Bearer ${idToken}` } : {}
+    };
     const fsResponse = await fetch(fsUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${idToken}`
-      },
+      headers,
       body: JSON.stringify(receiptPayload)
     });
     if (!fsResponse.ok) {
@@ -2019,7 +2132,7 @@ app.post("/api/subscription/approve-receipt", checkAuth, async (req, res) => {
           </div>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
-            Dear <strong>${userName}</strong>,
+            Dear <strong>${escapeHtml(userName)}</strong>,
           </p>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
@@ -2027,22 +2140,22 @@ app.post("/api/subscription/approve-receipt", checkAuth, async (req, res) => {
           </p>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
-            Your official <strong>Payment Receipt (${receiptNo})</strong> has been generated and attached to this email as a PDF. You can also view and download your past subscription receipts at any time from your Account settings panel.
+            Your official <strong>Payment Receipt (${escapeHtml(receiptNo)})</strong> has been generated and attached to this email as a PDF. You can also view and download your past subscription receipts at any time from your Account settings panel.
           </p>
           
           <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-bottom: 24px;">
             <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Plan:</td>
-                <td style="padding: 6px 0; color: #0f172a; font-weight: 700; text-align: right; text-transform: uppercase;">InvoCentric Pro (${billingCycle})</td>
+                <td style="padding: 6px 0; color: #0f172a; font-weight: 700; text-align: right; text-transform: uppercase;">InvoCentric Pro (${escapeHtml(billingCycle)})</td>
               </tr>
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Amount:</td>
-                <td style="padding: 6px 0; color: #166534; font-weight: 800; text-align: right;">\u20B9${amount}</td>
+                <td style="padding: 6px 0; color: #166534; font-weight: 800; text-align: right;">\u20B9${escapeHtml(amount)}</td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">UPI UTR:</td>
-                <td style="padding: 6px 0; color: #0f172a; font-family: monospace; font-weight: 700; text-align: right;">${upiIdRef}</td>
+                <td style="padding: 6px 0; color: #0f172a; font-family: monospace; font-weight: 700; text-align: right;">${escapeHtml(upiIdRef)}</td>
               </tr>
             </table>
           </div>
@@ -2115,7 +2228,7 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
       month: "short",
       year: "numeric"
     });
-    const receiptNo = `INV-2026-${Math.floor(1e5 + Math.random() * 9e5)}`;
+    const receiptNo = `INV-${(/* @__PURE__ */ new Date()).getFullYear()}-${import_crypto.default.randomInt(1e5, 1e6)}`;
     const dateStr = now.toLocaleString("en-IN", {
       timeZone: "Asia/Kolkata",
       day: "2-digit",
@@ -2251,12 +2364,13 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
         plan_renews_at: { stringValue: renewsAtISO }
       }
     };
-    fetch(fsReceiptUrl, {
+    const fsHeaders = {
+      "Content-Type": "application/json",
+      ...isFirebaseIdToken(idToken) ? { "Authorization": `Bearer ${idToken}` } : {}
+    };
+    await fetch(fsReceiptUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${idToken}`
-      },
+      headers: fsHeaders,
       body: JSON.stringify(receiptPayload)
     }).catch((err) => console.error("Failed to save claim receipt to Firestore REST:", err));
     const fsSubReqUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/subscription_requests?key=${apiKey}`;
@@ -2278,12 +2392,9 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
         notes: { stringValue: "Claimed 1-Month Free Pro Promotional Offer" }
       }
     };
-    fetch(fsSubReqUrl, {
+    await fetch(fsSubReqUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${idToken}`
-      },
+      headers: fsHeaders,
       body: JSON.stringify(subReqPayload)
     }).catch((err) => console.error("Failed to save claim to subscription_requests in Firestore REST:", err));
     const fsUserUpdateUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/users/${userId}?updateMask.fieldPaths=plan&updateMask.fieldPaths=plan_tier&updateMask.fieldPaths=plan_status&updateMask.fieldPaths=billing_cycle&updateMask.fieldPaths=plan_renews_at&updateMask.fieldPaths=free_trial_claimed&updateMask.fieldPaths=free_trial_claimed_at&updateMask.fieldPaths=subscription_status&updateMask.fieldPaths=subscription_pending&updateMask.fieldPaths=subscription_type&updateMask.fieldPaths=claim_receipt_no&key=${apiKey}`;
@@ -2302,12 +2413,9 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
         subscription_pending: { booleanValue: false }
       }
     };
-    fetch(fsUserUpdateUrl, {
+    await fetch(fsUserUpdateUrl, {
       method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${idToken}`
-      },
+      headers: fsHeaders,
       body: JSON.stringify(userUpdatePayload)
     }).catch((err) => console.error("Failed to update user profile to Pro in Firestore REST:", err));
     if (cleanEmail) {
@@ -2337,7 +2445,7 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
           </div>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
-            Dear <strong>${userName}</strong>,
+            Dear <strong>${escapeHtml(userName)}</strong>,
           </p>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
@@ -2345,7 +2453,7 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
           </p>
           
           <p style="font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 20px;">
-            Your official <strong>Payment Receipt (${receiptNo})</strong> has been generated and attached to this email as a PDF.
+            Your official <strong>Payment Receipt (${escapeHtml(receiptNo)})</strong> has been generated and attached to this email as a PDF.
           </p>
           
           <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-bottom: 24px;">
@@ -2360,7 +2468,7 @@ app.post("/api/subscription/claim-free-pro", checkAuth, async (req, res) => {
               </tr>
               <tr style="border-bottom: 1px solid #f1f5f9;">
                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Valid Until:</td>
-                <td style="padding: 6px 0; color: #166534; font-weight: 800; text-align: right;">${expiryFormatted}</td>
+                <td style="padding: 6px 0; color: #166534; font-weight: 800; text-align: right;">${escapeHtml(expiryFormatted)}</td>
               </tr>
               <tr>
                 <td style="padding: 6px 0; color: #64748b; font-weight: 500;">Paid Amount:</td>
@@ -2409,9 +2517,9 @@ app.get("/api/subscription/receipt-download/:receiptId", checkAuth, async (req, 
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/subscription_receipts/${receiptId}?key=${apiKey}`;
   try {
     const response = await fetch(url, {
-      headers: {
+      headers: isFirebaseIdToken(idToken) ? {
         "Authorization": `Bearer ${idToken}`
-      }
+      } : {}
     });
     if (!response.ok) {
       return res.status(404).send("Receipt not found");
@@ -2715,13 +2823,13 @@ async function dispatchEmail({
 }
 function generateInactivityEmailTemplate(input = "Business Partner", isPreview = false) {
   const data = typeof input === "string" ? { businessName: input } : input || {};
-  const businessName = data.businessName || "Business Partner";
-  const lastLoginDate = data.lastLoginDate || "Recently";
-  const daysInactive = data.daysInactive || "1 Day";
-  const invoiceCount = data.invoiceCount !== void 0 ? String(data.invoiceCount) : "0";
-  const stockCount = data.stockCount !== void 0 ? String(data.stockCount) : "0 Items";
-  const dueCount = data.dueCount !== void 0 ? String(data.dueCount) : "\u20B90";
-  const customerCount = data.customerCount !== void 0 ? String(data.customerCount) : "0";
+  const businessName = escapeHtml(data.businessName || "Business Partner");
+  const lastLoginDate = escapeHtml(data.lastLoginDate || "Recently");
+  const daysInactive = escapeHtml(data.daysInactive || "1 Day");
+  const invoiceCount = escapeHtml(data.invoiceCount !== void 0 ? String(data.invoiceCount) : "0");
+  const stockCount = escapeHtml(data.stockCount !== void 0 ? String(data.stockCount) : "0 Items");
+  const dueCount = escapeHtml(data.dueCount !== void 0 ? String(data.dueCount) : "\u20B90");
+  const customerCount = escapeHtml(data.customerCount !== void 0 ? String(data.customerCount) : "0");
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3197,7 +3305,9 @@ function startInactivityScheduler() {
     runInactivityRemindersCheck().then((res) => console.log(`[Inactivity Scheduler] Hourly scan complete: Checked ${res.checked}, Sent ${res.sent}, Failures: ${res.errors.length}`)).catch((err) => console.error("[Inactivity Scheduler] Hourly scan crash:", err));
   }, 36e5);
 }
-startInactivityScheduler();
+if (process.env.VERCEL !== "1") {
+  startInactivityScheduler();
+}
 app.get("/api/preview/otp-email", (req, res) => {
   const html = generateOtpEmailTemplate({
     otp: req.query.otp || "749205",
@@ -3220,6 +3330,11 @@ app.get("/api/preview/inactivity-email", (req, res) => {
   res.send(html);
 });
 app.get("/api/admin/smtp-status", checkAuth, async (req, res) => {
+  const adminEmail = "nomanshaikh1999@gmail.com";
+  const callerEmail = req.user?.email?.toLowerCase();
+  if (callerEmail !== adminEmail) {
+    return res.status(403).json({ error: "FORBIDDEN: Admin privileges required." });
+  }
   const isConfigured = Boolean(
     customSmtpConfig?.user && customSmtpConfig?.pass || process.env.SMTP_USER && process.env.SMTP_PASSWORD || process.env.RESEND_API_KEY
   );
@@ -3289,8 +3404,8 @@ app.post("/api/admin/test-smtp-connection", checkAuth, async (req, res) => {
         html: `
           <div style="font-family: sans-serif; padding: 24px; color: #1e293b; max-width: 600px; border: 1px solid #e2e8f0; border-radius: 12px;">
             <h2 style="color: #0d5c4b; margin-top: 0;">\u2713 SMTP Live Connection Verified</h2>
-            <p>Your InvoCentric billing mail engine is now fully functional and connected to <strong>${targetHost}</strong>.</p>
-            <p>From Account: <strong>${targetUser}</strong></p>
+            <p>Your InvoCentric billing mail engine is now fully functional and connected to <strong>${escapeHtml(targetHost)}</strong>.</p>
+            <p>From Account: <strong>${escapeHtml(targetUser)}</strong></p>
             <p>Dispatched At: <strong>${(/* @__PURE__ */ new Date()).toLocaleString("en-IN")}</strong></p>
             <div style="margin-top: 20px; padding: 12px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; color: #15803d; font-size: 13px;">
               System Reminders, Customer Invoices, and Automated Notifications will now be sent seamlessly.
@@ -3500,39 +3615,42 @@ To stop receiving these alerts, update your settings at https://invocentric.in/s
     res.status(500).json({ error: err.message || err });
   }
 });
-app.post("/api/users/sync-profile", async (req, res) => {
+app.post("/api/users/sync-profile", checkAuth, async (req, res) => {
   try {
-    const { uid, email, displayName, name, photoURL, businessName, phone, plan, status, role, is_admin, provider } = req.body;
-    if (!email && !uid) {
-      return res.status(400).json({ error: "UID or Email is required" });
+    const authUser = req.user;
+    const { displayName, name, photoURL, businessName, phone, provider } = req.body || {};
+    const cleanEmail = String(authUser?.email || "").trim().toLowerCase();
+    const cleanUid = String(authUser?.uid || (cleanEmail ? "user_" + cleanEmail.replace(/[^a-zA-Z0-9]/g, "_") : "")).trim();
+    if (!cleanEmail && !cleanUid) {
+      return res.status(400).json({ error: "Authenticated user identity is required" });
     }
-    const cleanEmail = (email || "").trim().toLowerCase();
-    const cleanUid = uid || (cleanEmail ? "user_" + cleanEmail.replace(/[^a-zA-Z0-9]/g, "_") : "user_" + Date.now());
     const db = loadUsersDb();
     const isOwnerEmail = cleanEmail === "nomanshaikh1999@gmail.com";
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const existing = db[cleanEmail] || db[cleanUid] || {};
+    const existing = cleanEmail && db[cleanEmail] || db[cleanUid] || {};
+    const safeName = String(displayName || name || existing.displayName || existing.name || (cleanEmail ? cleanEmail.split("@")[0] : "User")).slice(0, 150);
     const updated = {
       ...existing,
       uid: cleanUid,
-      email: cleanEmail || existing.email,
-      name: displayName || name || existing.name || (cleanEmail ? cleanEmail.split("@")[0] : "User"),
-      displayName: displayName || name || existing.displayName || (cleanEmail ? cleanEmail.split("@")[0] : "User"),
-      photoURL: photoURL !== void 0 ? photoURL : existing.photoURL || "",
-      provider: provider || existing.provider || "email",
-      plan: plan || existing.plan || (isOwnerEmail ? "pro" : "free"),
-      plan_tier: plan || existing.plan_tier || (isOwnerEmail ? "pro" : "free"),
-      businessName: businessName || existing.businessName || "",
-      phone: phone || existing.phone || "",
-      status: status || existing.status || "Active",
-      role: isOwnerEmail ? "owner" : role || existing.role || "user",
-      is_admin: isOwnerEmail ? true : is_admin !== void 0 ? is_admin : existing.is_admin || false,
+      email: cleanEmail || existing.email || "",
+      name: safeName,
+      displayName: safeName,
+      photoURL: typeof photoURL === "string" ? photoURL.slice(0, 2e3) : existing.photoURL || "",
+      provider: typeof provider === "string" ? provider.slice(0, 30) : existing.provider || "email",
+      // Privileged fields are NEVER accepted from client request body
+      plan: existing.plan || (isOwnerEmail ? "pro" : "free"),
+      plan_tier: existing.plan_tier || (isOwnerEmail ? "pro" : "free"),
+      businessName: typeof businessName === "string" ? businessName.slice(0, 200) : existing.businessName || "",
+      phone: typeof phone === "string" ? phone.slice(0, 30) : existing.phone || "",
+      status: existing.status || "Active",
+      role: isOwnerEmail ? "owner" : existing.role || "user",
+      is_admin: isOwnerEmail ? true : Boolean(existing.is_admin),
       createdAt: existing.createdAt || nowIso,
       lastLoginAt: nowIso,
       lastActiveAt: nowIso
     };
     if (cleanEmail) db[cleanEmail] = updated;
-    if (cleanUid) db[cleanUid] = updated;
+    if (cleanUid && cleanUid !== cleanEmail) db[cleanUid] = updated;
     saveUsersDb(db);
     return res.json({ success: true, user: updated });
   } catch (err) {
@@ -3634,8 +3752,11 @@ app.get("/api/cron/reminders", async (req, res) => {
   const isVercelCron = req.headers["x-vercel-cron"] === "1";
   const cronSecret = process.env.CRON_SECRET;
   const authHeader = req.headers.authorization;
-  const isSecretValid = cronSecret && authHeader === `Bearer ${cronSecret}`;
-  console.log(`[Cron Reminders] Inactive scan triggered (vercel=${isVercelCron}, secretValid=${!!isSecretValid}) at ${(/* @__PURE__ */ new Date()).toISOString()}`);
+  const isSecretValid = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
+  if (!isVercelCron && !isSecretValid) {
+    return res.status(401).json({ error: "UNAUTHORIZED: Valid cron authorization required." });
+  }
+  console.log(`[Cron Reminders] Inactive scan triggered (vercel=${isVercelCron}, secretValid=${isSecretValid}) at ${(/* @__PURE__ */ new Date()).toISOString()}`);
   try {
     const results = await runInactivityRemindersCheck(authHeader, false, false);
     res.status(200).json({
@@ -3681,7 +3802,7 @@ function broadcastToSse(sessionId, data) {
 
 `;
   sseClients.forEach((client) => {
-    if (client.sessionId === sessionId || client.sessionId === "default" || sessionId === "default") {
+    if (client.sessionId === sessionId) {
       try {
         client.res.write(payload);
       } catch (err) {
@@ -3701,12 +3822,18 @@ setInterval(() => {
     }
   });
 }, 1e3);
+function isValidScannerSessionId(sid) {
+  return typeof sid === "string" && sid !== "default" && /^[a-zA-Z0-9_-]{8,64}$/.test(sid);
+}
 app.get("/api/usb-scanner/events", (req, res) => {
+  const sessionId = String(req.query.sessionId || "");
+  if (!isValidScannerSessionId(sessionId)) {
+    return res.status(400).json({ error: "Valid sessionId (8-64 chars) is required." });
+  }
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders();
-  const sessionId = req.query.sessionId || "default";
   sseClients.push({ res, sessionId });
   res.write(`data: ${JSON.stringify({ type: "status", connected: isMobileConnected(sessionId) })}
 
@@ -3716,8 +3843,11 @@ app.get("/api/usb-scanner/events", (req, res) => {
   });
 });
 app.post("/api/usb-scanner/heartbeat", (req, res) => {
-  const { sessionId } = req.body;
-  const sid = sessionId || "default";
+  const { sessionId } = req.body || {};
+  if (!isValidScannerSessionId(sessionId)) {
+    return res.status(400).json({ error: "Valid sessionId is required." });
+  }
+  const sid = sessionId;
   mobileHeartbeats.set(sid, Date.now());
   const currentConnected = isMobileConnected(sid);
   const wasConnected = wasMobileConnectedMap.get(sid) || false;
@@ -3728,11 +3858,14 @@ app.post("/api/usb-scanner/heartbeat", (req, res) => {
   res.status(200).json({ success: true, connected: true });
 });
 app.post("/api/usb-scanner/scan", (req, res) => {
-  const { code, sessionId } = req.body;
-  if (!code || typeof code !== "string") {
-    return res.status(400).json({ error: "Missing barcode code" });
+  const { code, sessionId } = req.body || {};
+  if (!code || typeof code !== "string" || code.trim().length === 0 || code.length > 256) {
+    return res.status(400).json({ error: "Valid barcode code (max 256 chars) is required." });
   }
-  const sid = sessionId || "default";
+  if (!isValidScannerSessionId(sessionId)) {
+    return res.status(400).json({ error: "Valid sessionId is required." });
+  }
+  const sid = sessionId;
   mobileHeartbeats.set(sid, Date.now());
   wasMobileConnectedMap.set(sid, true);
   broadcastToSse(sid, { type: "scan", code: code.trim() });
@@ -3806,7 +3939,7 @@ async function startServer() {
         correlationId
       });
     });
-    const PORT = 3e3;
+    const PORT = Number(process.env.PORT) || 3e3;
     api_default.listen(PORT, "0.0.0.0", () => {
       console.log(`[Local Server] Server running on http://localhost:${PORT}`);
     });

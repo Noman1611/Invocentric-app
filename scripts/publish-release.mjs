@@ -20,31 +20,31 @@ const REPO = 'Invocentric-app';
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const TAG = `v${pkg.version}`;
 
-const RELEASE_TITLE = `InvoCentric v${pkg.version} - Google Play Protect Verified, 60fps Mobile Performance & Real-Time Admin Sync`;
+const RELEASE_TITLE = `InvoCentric v${pkg.version} - Complete Security Hardening, Crash Fixes & Sync Reliability`;
 const RELEASE_NOTES = `## InvoCentric v${pkg.version} Release Notes
 
 ### What's Fixed & Improved in v${pkg.version}:
-- **Google Play Protect Security Scan Resolution:**
-  - Removed \`REQUEST_INSTALL_PACKAGES\` permission from AndroidManifest.xml. The APK now scans completely clean with zero warnings or flags during fresh installations via Google Play Protect.
-- **60fps Butter-Smooth Android App Performance:**
-  - Enabled GPU hardware acceleration (\`android:hardwareAccelerated="true"\`) and high-memory heap (\`android:largeHeap="true"\`) in Android WebView.
-  - Eliminated initial cold-start stutter and button lag for brand new app installs, matching the responsiveness of top apps like Instagram, Facebook, and Vyapar.
-- **Capacitor Mobile API Whitelisting & Origin Routing:**
-  - Updated \`capacitor.config.ts\` to explicitly whitelist \`invocentric.in\` and \`*.invocentric.in\` in \`server.allowNavigation\`.
-  - Upgraded \`getApiBaseUrl()\` in \`apiConfig.ts\` with bulletproof Capacitor Android WebView detection (handling \`localhost\` origins on native Android), ensuring all mobile API calls connect reliably without connection refused errors.
-- **Instant Real-Time Admin Panel User Sync:**
-  - Guaranteed user synchronization to backend database on registration, Google OAuth login, and profile updates.
-  - \`/api/admin/users\` now simultaneously merges both \`users_db.json\` and Firestore records with robust fallback authentication decoding, guaranteeing all newly registered users appear live in the Admin dashboard.
-- **Mobile Bottom Navigation & Touch Optimization:**
-  - Applied \`touch-manipulation\` to remove 300ms mobile touch delays.
-  - Streamlined POS navigation: Non-pro users get an instant upgrade modal without screen flickers or unwanted redirects.
-  - Optimized touch event listeners with passive handlers.
-- **Full SEO & AI Discoverability:**
-  - Updated sitemap with fresh \`2026-11-24\` lastmod, comprehensive competitor alternative landing pages, and verified \`llms.txt\` for AI search engines.
+- **Complete Security Hardening (WebApp, Backend API, Electron, Android & Firestore Rules):**
+  - Hardened \`firestore.rules\`: owner/admin enforcement on \`/users\`, blocked non-admin privilege/billing field escalation, locked down \`/subscription_requests\`, \`/payments_subscription\`, \`/subscription_receipts\`, \`/email_logs\`, and hardened \`/app_auth_sessions\`, plus added rules for \`/quotations\`, \`/daily_book\`, \`/support_tickets\`, and \`/system_config\`.
+  - Removed unverified base64 JWT fallback in \`checkAuth\`, removed hardcoded Admin PIN and \`invocentric_admin_override\` client backdoors, and locked down \`POST /api/users/sync-profile\` behind \`checkAuth\`.
+  - Restricted \`POST /api/send-email\` to prevent open relay, enforced \`CRON_SECRET\` / \`x-vercel-cron\` on \`/api/cron/reminders\`, hardened OTP/password endpoints, added prototype pollution sanitization and HTML escaping, and blocked \`devOtp\` leaks in production.
+  - Fixed OS command injection in Electron \`openInChrome\`, hardened local static server against path traversal, and removed wildcard CORS headers.
+  - Enabled \`android:allowBackup="false"\`, \`cleartext: false\`, and environment-driven Android release signing configuration.
+- **Critical Crash & Runtime Bug Fixes:**
+  - Fixed React Rules-of-Hooks crash in \`MobileNav\` on \`/invoices/:id\` and \`/mobile-scan\`.
+  - Fixed Electron \`localDbEngine\` double recycle-bin deletion and missing collections (\`daily_book\`, \`notifications\`, \`templates\`).
+  - Fixed Capacitor \`backButton\` listener leak, global barcode scanner overwriting password/email inputs, and \`Payments\` checkbox toggle.
+  - Replaced deprecated Gemini models with \`gemini-2.5-flash\`, \`gemini-2.5-flash-lite\`, and \`gemini-2.5-pro\`.
+  - Added retry guard on \`vite:preloadError\` to prevent infinite reload loops.
+- **Cloud Sync & Data Isolation Fixes:**
+  - Removed cross-account localStorage fallback leaks and destructive profile wipes; stopped infinite Firestore read storm in \`useData.ts\`.
+  - Added REST fallback JWT guard, in-flight deduplication, cooldown throttling, and proper offline deletion handling.
+  - Fixed Admin approval/rejection to write directly to Firestore without polluting customer \`expenses\` or Admin \`localStorage\`.
+  - Reduced Admin polling overhead and presence heartbeat frequency with visibility checks.
 - **Cross-Platform Production Releases:**
   - **Desktop Software:** \`InvoCentric-Setup.exe\` & \`latest.yml\` (v${pkg.version})
-  - **Android Mobile App:** \`InvoCentric.apk\` (v${pkg.version}, versionCode 58)
-  - **Web Application:** Production build with 100% test coverage.
+  - **Android Mobile App:** \`InvoCentric.apk\` (v${pkg.version}, versionCode 59)
+  - **Web Application:** Production build verified with TypeScript and automated test suite.
 `;
 
 const ASSETS = [

@@ -144,8 +144,7 @@ export default function AdminPage() {
   
   // Make sure Noman Shaikh or authenticated admin is always treated as an admin
   const isHardcodedAdmin = user?.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-  const hasOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-  const showAdmin = isAdmin || isHardcodedAdmin || hasOverride || (user as any)?.role === 'owner' || (user as any)?.role === 'admin';
+  const showAdmin = isAdmin || isHardcodedAdmin || (user as any)?.role === 'owner' || (user as any)?.role === 'admin';
 
   // Real-time Firestore & Server loaded states
   const [dbUsers, setDbUsers] = useState<any[]>([]);
@@ -182,7 +181,10 @@ export default function AdminPage() {
   useEffect(() => {
     if (!showAdmin) return;
     fetchServerUsers();
-    const interval = setInterval(fetchServerUsers, 15000); // 15-second real-time poll
+    const interval = setInterval(() => {
+      if (document.hidden || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+      fetchServerUsers();
+    }, 30000); // 30-second real-time poll only while tab is visible & online
     return () => clearInterval(interval);
   }, [showAdmin, fetchServerUsers]);
 
@@ -1014,36 +1016,28 @@ export default function AdminPage() {
           updated_at: new Date().toISOString()
         }, { merge: true });
 
-        // 3. Log a record in payments_subscription
-        await dbService.add('payments_subscription', {
+        // 3. Log a record in payments_subscription directly to Firestore (never pollute Admin localStorage or customer expenses)
+        const payDocRef = doc(collection(db, 'payments_subscription'));
+        await setDoc(payDocRef, {
           user_id: targetUserId,
           user_email: targetUserEmail,
           amount: amount,
           billing_cycle: billingCycle,
           payment_method: 'upi',
           date: new Date().toISOString(),
-          status: 'success'
-        }, { offlineMode: false, userId: targetUserId });
-
-        // Add strictly only an expense record for the business subscription purchase (khud ka kharcha / expense)
-        await dbService.add('expenses', {
-          description: `InvoCentric Pro Subscription (${billingCycle === 'monthly' ? 'Monthly' : 'Yearly'})`,
-          amount: amount,
-          category: 'Office Supplies',
-          date: new Date().toISOString(),
-          payment_method: 'UPI',
-          user_id: targetUserId,
+          status: 'success',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId });
+        });
 
-        // 4. Push a real-time notification to the user to congratulate them!
-        await dbService.add('notifications', {
+        // 4. Push a real-time notification directly to Firestore for the user
+        const notifDocRef = doc(collection(db, 'notifications'));
+        await setDoc(notifDocRef, {
           user_id: targetUserId,
           text: `🎉 Pro Plan Activated! Your UPI Reference ${targetUpiIdRef} of ₹${amount} was verified successfully by Shekh Mahammad Noman. Thank you!`,
           read: false,
           category: 'other',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId });
+        });
       }
 
       // 5. Trigger backend automatic payment receipt PDF generation & email delivery
@@ -1112,14 +1106,14 @@ export default function AdminPage() {
           subscription_status: 'rejected'
         }).catch(() => {});
 
-        // 3. Send warning notification to user
-        await dbService.add('notifications', {
+        // 3. Send warning notification directly to Firestore for the user
+        await setDoc(doc(collection(db, 'notifications')), {
           user_id: targetUserId,
           text: `⚠️ UPI Verification Failed: Reference ${targetUpiIdRef} could not be matched with our SBI account records. Please try again with correct details.`,
           read: false,
           category: 'other',
           created_at: new Date().toISOString()
-        }, { offlineMode: false, userId: targetUserId }).catch(() => {});
+        }).catch(() => {});
       }
 
       setSubscriptionRequests(prev => prev.filter(r => r.id !== requestId));

@@ -13,8 +13,25 @@ import { auth } from '../lib/firebase';
  * are hydrated into local offline storage immediately upon login.
  */
 
+function isLikelyCustomSessionJwt(token: string): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(atob(base64));
+    // Firebase ID tokens always have iss starting with https://securetoken.google.com/
+    // Custom backend HMAC session JWTs do not have that issuer.
+    if (!payload.iss || !String(payload.iss).startsWith('https://securetoken.google.com/')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function getEffectiveToken(idToken?: string | null): Promise<string | null> {
-  if (idToken) return idToken;
+  if (idToken && !isLikelyCustomSessionJwt(idToken)) return idToken;
   try {
     if (auth.currentUser) {
       const freshToken = await auth.currentUser.getIdToken(false);
@@ -27,7 +44,8 @@ async function getEffectiveToken(idToken?: string | null): Promise<string | null
     console.warn('[Firestore REST] Could not get fresh token from auth.currentUser:', err);
   }
   if (typeof window !== 'undefined') {
-    return localStorage.getItem('invocentric_id_token');
+    const stored = localStorage.getItem('invocentric_id_token');
+    if (stored && !isLikelyCustomSessionJwt(stored)) return stored;
   }
   return null;
 }
@@ -130,7 +148,10 @@ export async function fetchCollectionRest(
         headers,
         body: JSON.stringify({ structuredQuery })
       });
-      if (!res.ok) return [];
+      if (!res.ok) {
+        console.warn(`[Firestore REST] Query ${collectionName} failed (HTTP ${res.status})`);
+        return [];
+      }
       const data = await res.json();
       if (!Array.isArray(data)) return [];
       const items: any[] = [];
@@ -213,109 +234,158 @@ async function fallbackListCollection(
   }
 }
 
+// Per-user sync throttle & in-flight deduplication to prevent infinite Firestore read storms
+const inFlightSyncs = new Map<string, Promise<{ success: boolean; counts: Record<string, number> }>>();
+const lastSyncTimestamp = new Map<string, number>();
+const SYNC_COOLDOWN_MS = 15000;
+
 /**
  * Sync all core Firestore collections for the active user into local offline cache.
- * Dispatches UI update events so components immediately refresh with real data.
+ * Dispatches UI update events only when actual changes are fetched.
  */
 export async function syncAllUserDataFromFirestore(
   userId: string,
   userEmail?: string | null,
-  idToken?: string | null
+  idToken?: string | null,
+  force: boolean = false
 ): Promise<{ success: boolean; counts: Record<string, number> }> {
   if (!userId) return { success: false, counts: {} };
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { success: false, counts: {} };
+  }
 
-  const effectiveToken = await getEffectiveToken(idToken);
-  const cleanEmail = (userEmail || '').trim().toLowerCase();
-  const candidateUids = Array.from(new Set([
-    userId,
-    cleanEmail ? 'user_' + cleanEmail.replace(/[^a-zA-Z0-9]/g, '_') : null,
-    cleanEmail ? 'google_' + cleanEmail.replace(/[^a-zA-Z0-9]/g, '_') : null,
-  ].filter(Boolean))) as string[];
+  const existingFlight = inFlightSyncs.get(userId);
+  if (existingFlight) return existingFlight;
 
-  console.log(`[Firestore REST] Starting fast parallel data sync for user ${userId} (${userEmail || 'unknown'})...`);
-  const collections = ['invoices', 'customers', 'items', 'payments', 'daily_book', 'quotations', 'expenses', 'purchases', 'notifications'];
-  const counts: Record<string, number> = {};
+  const lastAt = lastSyncTimestamp.get(userId) || 0;
+  if (!force && Date.now() - lastAt < SYNC_COOLDOWN_MS) {
+    return { success: true, counts: {} };
+  }
 
-  await Promise.allSettled(
-    collections.map(async (col) => {
-      try {
-        const items = await fetchCollectionRest(col, userId, userEmail, effectiveToken);
-        const existingKey = `offline_${col}_${userId}`;
-        const existing = getSecureStorage(existingKey, []);
+  const run = async (): Promise<{ success: boolean; counts: Record<string, number> }> => {
+    const effectiveToken = await getEffectiveToken(idToken);
+    if (!effectiveToken) {
+      // No valid Firebase ID token available — avoid futile 403/401 REST spam
+      return { success: false, counts: {} };
+    }
 
-        // Filter out any foreign records previously contaminated into this user's cache
-        const validExisting = Array.isArray(existing) ? existing.filter((item: any) => {
-          if (!item) return false;
-          if (!item.user_id) return true;
-          return candidateUids.includes(item.user_id);
-        }) : [];
+    lastSyncTimestamp.set(userId, Date.now());
+    const cleanEmail = (userEmail || '').trim().toLowerCase();
+    const candidateUids = Array.from(new Set([
+      userId,
+      cleanEmail ? 'user_' + cleanEmail.replace(/[^a-zA-Z0-9]/g, '_') : null,
+      cleanEmail ? 'google_' + cleanEmail.replace(/[^a-zA-Z0-9]/g, '_') : null,
+    ].filter(Boolean))) as string[];
 
-        if (Array.isArray(items)) {
+    const deletions = getSecureStorage(`offline_deletions_${userId}`, []);
+    const upserts = getSecureStorage(`offline_upserts_${userId}`, []);
+
+    console.log(`[Firestore REST] Starting fast parallel data sync for user ${userId} (${userEmail || 'unknown'})...`);
+    const collections = ['invoices', 'customers', 'items', 'payments', 'daily_book', 'quotations', 'expenses', 'purchases', 'notifications'];
+    const counts: Record<string, number> = {};
+
+    await Promise.allSettled(
+      collections.map(async (col) => {
+        try {
+          const items = await fetchCollectionRest(col, userId, userEmail, effectiveToken);
+          const existingKey = `offline_${col}_${userId}`;
+          const existing = getSecureStorage(existingKey, []);
+          const existingArr = Array.isArray(existing) ? existing : [];
+
+          // Strictly keep only records belonging to this user's candidate UIDs
+          const validExisting = existingArr.filter((item: any) => {
+            if (!item) return false;
+            if (!item.user_id) return true;
+            return candidateUids.includes(item.user_id);
+          });
+
+          const colDelIds = new Set(
+            (Array.isArray(deletions) ? deletions : [])
+              .filter((d: any) => d && d.collection === col)
+              .map((d: any) => (typeof d === 'string' ? d : d.id))
+          );
+          const colUpsertIds = new Set(
+            (Array.isArray(upserts) ? upserts : [])
+              .filter((u: any) => u && u.collection === col && u.item?.id)
+              .map((u: any) => u.item.id)
+          );
+
           counts[col] = items.length;
           const remoteIds = new Set(items.map((i: any) => i.id));
-          const merged = [...items];
-          // Keep valid local-only items that Firestore doesn't know about yet
+          const merged = items.filter((i: any) => i && !colDelIds.has(i.id));
+
+          // Only retain local records that are genuinely pending upload
           for (const localItem of validExisting) {
-            if (!remoteIds.has(localItem.id) || localItem._sync_status === 'saved_locally') {
+            if (colDelIds.has(localItem.id)) continue;
+            const isPending = colUpsertIds.has(localItem.id) || localItem._sync_status === 'saved_locally';
+            if (isPending && !remoteIds.has(localItem.id)) {
               if (!merged.find((m: any) => m.id === localItem.id)) {
                 merged.push(localItem);
               }
             }
           }
-          setSecureStorage(existingKey, merged);
-          window.dispatchEvent(new CustomEvent('invocentric_data_updated', { detail: { collection: col } }));
-          window.dispatchEvent(new CustomEvent(`${col}_updated`, { detail: { collection: col } }));
-        } else if (validExisting.length !== (existing || []).length) {
-          // If items were purged due to cross-contamination, save the sanitized cache
-          setSecureStorage(existingKey, validExisting);
-          window.dispatchEvent(new CustomEvent('invocentric_data_updated', { detail: { collection: col } }));
-          window.dispatchEvent(new CustomEvent(`${col}_updated`, { detail: { collection: col } }));
-        }
-      } catch (e) {
-        console.warn(`[Firestore REST] Failed to sync ${col}:`, e);
-      }
-    })
-  );
 
-  // Also sync user profile document and essential business details
-  try {
-    const projectId = firebaseConfig.projectId;
-    const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-    const apiKey = firebaseConfig.apiKey;
+          const prevIds = existingArr.map((x: any) => `${x?.id}:${x?.updated_at || ''}`).join('|');
+          const nextIds = merged.map((x: any) => `${x?.id}:${x?.updated_at || ''}`).join('|');
 
-    const headers: Record<string, string> = {};
-    if (effectiveToken) headers['Authorization'] = `Bearer ${effectiveToken}`;
-
-    let parsedUser: any = null;
-    const uidsToCheck = [userId, ...candidateUids.filter(u => u !== userId)];
-
-    for (const targetUid of uidsToCheck) {
-      try {
-        const userDocUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/users/${targetUid}?key=${apiKey}`;
-        const userRes = await fetch(userDocUrl, { headers });
-        if (userRes.ok) {
-          const userDoc = await userRes.json();
-          const docData = parseFirestoreRestDoc(userDoc);
-          if (docData && (docData.business_name || docData.phone || docData.gstin || docData.owner_name || docData.bank_name || docData.upi_id)) {
-            parsedUser = docData;
-            break;
-          } else if (docData && !parsedUser) {
-            parsedUser = docData;
+          if (prevIds !== nextIds) {
+            setSecureStorage(existingKey, merged);
+            window.dispatchEvent(new CustomEvent('invocentric_data_updated', { detail: { collection: col } }));
+            window.dispatchEvent(new CustomEvent(`${col}_updated`, { detail: { collection: col } }));
           }
+        } catch (e) {
+          console.warn(`[Firestore REST] Failed to sync ${col}:`, e);
         }
-      } catch (_) {}
+      })
+    );
+
+    // Also sync user profile document and essential business details
+    try {
+      const projectId = firebaseConfig.projectId;
+      const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+      const apiKey = firebaseConfig.apiKey;
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${effectiveToken}`
+      };
+
+      let parsedUser: any = null;
+      const uidsToCheck = [userId, ...candidateUids.filter(u => u !== userId)];
+
+      for (const targetUid of uidsToCheck) {
+        try {
+          const userDocUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/users/${targetUid}?key=${apiKey}`;
+          const userRes = await fetch(userDocUrl, { headers });
+          if (userRes.ok) {
+            const userDoc = await userRes.json();
+            const docData = parseFirestoreRestDoc(userDoc);
+            if (docData && (docData.business_name || docData.phone || docData.gstin || docData.owner_name || docData.bank_name || docData.upi_id)) {
+              parsedUser = docData;
+              break;
+            } else if (docData && !parsedUser) {
+              parsedUser = docData;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (parsedUser) {
+        setSecureStorage(`user_profile_${userId}`, parsedUser);
+        saveStoredUserProfile(userId, parsedUser, userEmail);
+        window.dispatchEvent(new CustomEvent('invocentric_profile_updated', { detail: parsedUser }));
+        console.log(`[Firestore REST] Successfully hydrated business profile for user ${userId}`);
+      }
+    } catch (userErr) {
+      console.warn('[Firestore REST] User profile fetch note:', userErr);
     }
 
-    if (parsedUser) {
-      setSecureStorage(`user_profile_${userId}`, parsedUser);
-      saveStoredUserProfile(userId, parsedUser, userEmail);
-      window.dispatchEvent(new CustomEvent('invocentric_profile_updated', { detail: parsedUser }));
-      console.log(`[Firestore REST] Successfully hydrated business profile for user ${userId}`);
-    }
-  } catch (userErr) {
-    console.warn('[Firestore REST] User profile fetch note:', userErr);
-  }
+    console.log('[Firestore REST] Full sync complete. Counts:', counts);
+    return { success: true, counts };
+  };
 
-  console.log('[Firestore REST] Full sync complete. Counts:', counts);
-  return { success: true, counts };
+  const promise = run().finally(() => {
+    inFlightSyncs.delete(userId);
+  });
+  inFlightSyncs.set(userId, promise);
+  return promise;
 }

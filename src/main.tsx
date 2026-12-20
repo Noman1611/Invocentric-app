@@ -34,7 +34,7 @@ if (typeof window !== 'undefined') {
     'should only be loaded in a browser extension',
     'chrome-extension://',
     'moz-extension://',
-    'extension',
+    'safari-extension://',
     'ResizeObserver loop completed with undelivered notifications',
     'ResizeObserver loop limit exceeded'
   ];
@@ -64,45 +64,68 @@ if (typeof window !== 'undefined') {
     }
   }, true);
 
-  // Automatically reload when Vite fails to fetch a dynamic chunk
-  window.addEventListener('vite:preloadError', (event) => {
+  const safeReloadOnceForChunk = () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+    try {
+      const lastReload = Number(sessionStorage.getItem('invocentric_chunk_reload_ts') || '0');
+      if (Date.now() - lastReload < 60000) return false;
+      sessionStorage.setItem('invocentric_chunk_reload_ts', String(Date.now()));
+    } catch {
+      return false;
+    }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.getRegistrations().then(function(registrations) {
-        for(let registration of registrations) {
+        for (let registration of registrations) {
           registration.unregister();
         }
-      });
+      }).catch(() => {});
     }
     if ('caches' in window) {
       caches.keys().then((names) => {
         names.forEach(name => caches.delete(name));
-      });
+      }).catch(() => {});
     }
     window.location.reload();
+    return true;
+  };
+
+  // Automatically reload once when Vite fails to fetch a dynamic chunk
+  window.addEventListener('vite:preloadError', () => {
+    safeReloadOnceForChunk();
   });
 }
 
 function ErrorFallback({ error, resetErrorBoundary }: { error: Error; resetErrorBoundary: () => void }) {
-  // Automatically reload on dynamic import failure due to caching
+  // Automatically reload once on dynamic import failure due to stale cache (prevent infinite loop)
   if (
     error.message.includes('Failed to fetch dynamically imported module') ||
     error.message.includes('Importing a module script failed') ||
     error.message.includes('dynamically imported module')
   ) {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then(function(registrations) {
-        for(let registration of registrations) {
-          registration.unregister();
+    let didReload = false;
+    try {
+      const lastReload = Number(sessionStorage.getItem('invocentric_chunk_reload_ts') || '0');
+      if (typeof navigator !== 'undefined' && navigator.onLine && Date.now() - lastReload >= 60000) {
+        sessionStorage.setItem('invocentric_chunk_reload_ts', String(Date.now()));
+        didReload = true;
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function(registrations) {
+            for (let registration of registrations) {
+              registration.unregister();
+            }
+          }).catch(() => {});
         }
-      });
+        if ('caches' in window) {
+          caches.keys().then((names) => {
+            names.forEach(name => caches.delete(name));
+          }).catch(() => {});
+        }
+        window.location.reload();
+      }
+    } catch {
+      didReload = false;
     }
-    if ('caches' in window) {
-      caches.keys().then((names) => {
-        names.forEach(name => caches.delete(name));
-      });
-    }
-    window.location.reload();
-    return null;
+    if (didReload) return null;
   }
 
   return (

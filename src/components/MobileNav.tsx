@@ -14,26 +14,7 @@ export default function MobileNav() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  // Do not render bottom nav on document viewer or fullscreen scanner routes
-  const isInvoiceDetail = (location.pathname.startsWith('/invoices/') || location.pathname.startsWith('/invoices/view/')) &&
-    !location.pathname.startsWith('/invoices/create') &&
-    !location.pathname.startsWith('/invoices/new') &&
-    !location.pathname.startsWith('/invoices/edit') &&
-    location.pathname !== '/invoices';
-
-  if (
-    isInvoiceDetail ||
-    location.pathname.startsWith('/mobile-scan')
-  ) {
-    return null;
-  }
-
-  const isHomeActive = location.pathname === '/' || location.pathname === '/dashboard';
-  const isCreateActive = location.pathname === '/invoices/create' || location.pathname === '/invoices/new';
-  const isPosActive = location.pathname.startsWith('/pos');
-  const isSettingsActive = location.pathname.startsWith('/settings');
-
-  // Currently expanded tab (shows text label for a timed window, then collapses to compact dock)
+  // All hooks must be called unconditionally before any early return
   const [expandedTab, setExpandedTab] = useState<string | null>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -84,6 +65,25 @@ export default function MobileNav() {
       window.removeEventListener('click', handleOutsideClick);
     };
   }, []);
+
+  // Do not render bottom nav on document viewer or fullscreen scanner routes
+  const isInvoiceDetail = (location.pathname.startsWith('/invoices/') || location.pathname.startsWith('/invoices/view/')) &&
+    !location.pathname.startsWith('/invoices/create') &&
+    !location.pathname.startsWith('/invoices/new') &&
+    !location.pathname.startsWith('/invoices/edit') &&
+    location.pathname !== '/invoices';
+
+  if (
+    isInvoiceDetail ||
+    location.pathname.startsWith('/mobile-scan')
+  ) {
+    return null;
+  }
+
+  const isHomeActive = location.pathname === '/' || location.pathname === '/dashboard';
+  const isCreateActive = location.pathname === '/invoices/create' || location.pathname === '/invoices/new';
+  const isPosActive = location.pathname.startsWith('/pos');
+  const isSettingsActive = location.pathname.startsWith('/settings');
 
   return (
     <nav className="fixed bottom-0 left-0 right-0 z-40 md:hidden print:hidden h-[calc(76px+env(safe-area-inset-bottom,0px))] pb-safe flex items-center justify-center px-2 pointer-events-none">

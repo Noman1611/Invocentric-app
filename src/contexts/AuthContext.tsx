@@ -837,8 +837,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.setItem('app_mode', profile.app_mode);
         }
         const isOwnerEmail = user.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-        const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-        const isUserAdmin = isOwnerEmail || hasAdminOverride || profile?.is_admin === true || profile?.role === 'owner' || profile?.role === 'admin';
+        const isUserAdmin = isOwnerEmail || profile?.is_admin === true || profile?.role === 'owner' || profile?.role === 'admin';
         setRole(isOwnerEmail ? 'owner' : (profile?.role === 'owner' ? 'owner' : (profile?.role || 'user')));
         setSubscriptionPending(!!profile?.subscription_pending);
         setSubscriptionStatus(profile?.subscription_status || null);
@@ -881,8 +880,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       
       const isOwnerEmail = user.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-      const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-      const isUserAdmin = isOwnerEmail || hasAdminOverride || profile?.is_admin === true || profile?.role === 'owner' || profile?.role === 'admin';
+      const isUserAdmin = isOwnerEmail || profile?.is_admin === true || profile?.role === 'owner' || profile?.role === 'admin';
       setRole(isOwnerEmail ? 'owner' : (profile?.role === 'owner' ? 'owner' : (profile?.role || 'user')));
       setSubscriptionPending(!!profile?.subscription_pending);
       setSubscriptionStatus(profile?.subscription_status || null);
@@ -910,8 +908,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       
       const emailPrefix = firebaseUser.email ? firebaseUser.email.split('@')[0] : 'User';
       const formattedDefaultName = emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1);
-      const safeDisplayName = (firebaseUser.displayName && !firebaseUser.displayName.toLowerCase().includes('noman') && !firebaseUser.displayName.toLowerCase().includes('shekh'))
-        ? firebaseUser.displayName
+      const safeDisplayName = firebaseUser.displayName?.trim()
+        ? firebaseUser.displayName.trim()
         : (isOwnerEmail ? 'Shekh Mahammad Noman' : formattedDefaultName);
 
       const profileData: any = {
@@ -948,26 +946,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       saveStoredUserProfile(firebaseUser.uid, profileData, firebaseUser.email);
       console.log("Profile ensured in Firestore successfully");
 
-      // Bridge: Sync with server users database so user appears in Admin Panel instantly
+      // Bridge: Sync with server users database using verified Bearer token (no client-claimed role/is_admin/plan)
       try {
-        fetch(apiUrl('/api/users/sync-profile'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uid: firebaseUser.uid,
-            email: firebaseUser.email,
-            displayName: safeDisplayName,
-            name: safeDisplayName,
-            photoURL: firebaseUser.photoURL || null,
-            businessName: cached?.business_name || '',
-            phone: cached?.phone || '',
-            plan: profileData.plan,
-            status: profileData.status,
-            role: profileData.role,
-            is_admin: profileData.is_admin,
-            provider: (firebaseUser.providerData?.[0]?.providerId === 'google.com') ? 'google' : 'email'
-          })
-        }).catch(() => {});
+        const idTok = typeof firebaseUser.getIdToken === 'function' ? await firebaseUser.getIdToken().catch(() => '') : '';
+        if (idTok) {
+          fetch(apiUrl('/api/users/sync-profile'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${idTok}`
+            },
+            body: JSON.stringify({
+              displayName: safeDisplayName,
+              name: safeDisplayName,
+              photoURL: firebaseUser.photoURL || null,
+              businessName: cached?.business_name || '',
+              phone: cached?.phone || '',
+              provider: (firebaseUser.providerData?.[0]?.providerId === 'google.com') ? 'google' : 'email'
+            })
+          }).catch(() => {});
+        }
       } catch (_) {}
     } catch (err) {
       console.warn("Could not ensure profile in Firestore (safe fallback active):", err);
@@ -1026,32 +1024,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.setItem('app_mode', profile.app_mode);
         }
         const isOwnerEmail = firebaseUser.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-        const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-        const isUserAdmin = isOwnerEmail || hasAdminOverride || profile.is_admin === true || profile.role === 'owner' || profile.role === 'admin';
+        const isUserAdmin = isOwnerEmail || profile.is_admin === true || profile.role === 'owner' || profile.role === 'admin';
         setRole(isOwnerEmail ? 'owner' : (profile.role === 'owner' ? 'owner' : (profile.role || 'user')));
         setSubscriptionPending(!!profile.subscription_pending);
         setSubscriptionStatus(profile.subscription_status || null);
         setSubscriptionRequestRef(profile.subscription_request_ref || null);
         setIsAdmin(isUserAdmin);
 
-        // Self-Healing Sanitation for contaminated non-admin profiles
+        // Self-Healing Sanitation ONLY for exact hardcoded owner leak into non-admin profiles
         if (!isOwnerEmail && !profile.is_admin && profile.role !== 'owner') {
-          const rawOwner = String(profile.owner_name || '').toLowerCase();
-          const rawBusiness = String(profile.business_name || '').toLowerCase();
-          const rawPhone = String(profile.phone || '');
-          const rawAddress = String(profile.address || '').toLowerCase();
-          const rawUpi = String(profile.upi_id || '').toLowerCase();
+          const rawPhone = String(profile.phone || '').replace(/\D/g, '');
+          const rawUpi = String(profile.upi_id || '').toLowerCase().trim();
+          const rawEmailField = String(profile.email || '').toLowerCase().trim();
 
-          const isContaminated = 
-            rawOwner.includes('noman') ||
-            rawOwner.includes('shekh') ||
-            rawBusiness.includes('graphic designer') ||
-            rawBusiness.includes('noman') ||
-            rawBusiness.includes('invocentric main') ||
-            rawPhone.includes('9824194869') ||
-            rawAddress.includes('patan') ||
-            rawUpi.includes('shekhnoman') ||
-            rawUpi.includes('noman');
+          const isContaminated =
+            rawEmailField === 'nomanshaikh1999@gmail.com' ||
+            rawUpi === 'shekhnoman@sbi' ||
+            rawUpi.startsWith('shekhnoman@') ||
+            (rawPhone.endsWith('9824194869') && rawUpi.includes('noman'));
 
           if (isContaminated) {
             const emailPrefix = firebaseUser.email ? firebaseUser.email.split('@')[0] : 'User';
@@ -1109,26 +1099,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           console.warn("Could not update last_login_at timestamp:", updateErr);
         }
 
-        // Bridge: Sync with server users database so user appears in Admin Panel instantly
+        // Bridge: Sync with server users database using verified Bearer token
         try {
-          fetch(apiUrl('/api/users/sync-profile'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email,
-              displayName: profile?.display_name || firebaseUser.displayName || '',
-              name: profile?.owner_name || profile?.display_name || firebaseUser.displayName || '',
-              photoURL: profile?.photo_url || firebaseUser.photoURL || '',
-              businessName: profile?.business_name || '',
-              phone: profile?.phone || '',
-              plan: profile?.plan || 'free',
-              status: profile?.status || 'Active',
-              role: profile?.role || 'user',
-              is_admin: Boolean(profile?.is_admin || isOwnerEmail),
-              provider: (firebaseUser.providerData?.[0]?.providerId === 'google.com') ? 'google' : 'email'
-            })
-          }).catch(() => {});
+          const idTok = typeof firebaseUser.getIdToken === 'function' ? await firebaseUser.getIdToken().catch(() => '') : '';
+          if (idTok) {
+            fetch(apiUrl('/api/users/sync-profile'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${idTok}`
+              },
+              body: JSON.stringify({
+                displayName: profile?.display_name || firebaseUser.displayName || '',
+                name: profile?.owner_name || profile?.display_name || firebaseUser.displayName || '',
+                photoURL: profile?.photo_url || firebaseUser.photoURL || '',
+                businessName: profile?.business_name || '',
+                phone: profile?.phone || '',
+                provider: (firebaseUser.providerData?.[0]?.providerId === 'google.com') ? 'google' : 'email'
+              })
+            }).catch(() => {});
+          }
         } catch (_) {}
       } else {
         // Profile missing or read incomplete: safely ensure profile exists in Firestore and server
@@ -1232,8 +1222,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             localStorage.setItem('app_mode', cachedProfile.app_mode);
           }
           const isOwnerEmail = firebaseUser.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-          const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-          const isUserAdmin = isOwnerEmail || hasAdminOverride || cachedProfile.is_admin === true || cachedProfile.role === 'owner' || cachedProfile.role === 'admin';
+          const isUserAdmin = isOwnerEmail || cachedProfile.is_admin === true || cachedProfile.role === 'owner' || cachedProfile.role === 'admin';
           setRole(isOwnerEmail ? 'owner' : (cachedProfile.role === 'owner' ? 'owner' : (cachedProfile.role || 'user')));
           setSubscriptionPending(!!cachedProfile.subscription_pending);
           setSubscriptionStatus(cachedProfile.subscription_status || null);
@@ -1241,9 +1230,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setIsAdmin(isUserAdmin);
         } else {
           const isOwnerEmail = firebaseUser.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-          const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
           setRole(isOwnerEmail ? 'owner' : 'user');
-          setIsAdmin(isOwnerEmail || hasAdminOverride);
+          setIsAdmin(isOwnerEmail);
         }
 
         // 4. Release loading immediately so user sees their dashboard instantly without any 5-second hang
@@ -1273,8 +1261,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     localStorage.setItem('app_mode', cachedProfile.app_mode);
                   }
                   const isOwnerEmail = parsed.email?.toLowerCase() === 'nomanshaikh1999@gmail.com';
-                  const hasAdminOverride = typeof window !== 'undefined' && localStorage.getItem('invocentric_admin_override') === 'true';
-                  const isUserAdmin = isOwnerEmail || hasAdminOverride || cachedProfile.is_admin === true || cachedProfile.role === 'owner' || cachedProfile.role === 'admin';
+                  const isUserAdmin = isOwnerEmail || cachedProfile.is_admin === true || cachedProfile.role === 'owner' || cachedProfile.role === 'admin';
                   setRole(isOwnerEmail ? 'owner' : (cachedProfile.role === 'owner' ? 'owner' : (cachedProfile.role || 'user')));
                   setSubscriptionPending(!!cachedProfile.subscription_pending);
                   setSubscriptionStatus(cachedProfile.subscription_status || null);
@@ -1573,21 +1560,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await handleUserChange(syntheticUser);
       syncAllUserDataFromFirestore(data.uid, data.email, token).catch(() => {});
 
-      // Bridge: Guarantee external/Google session user is synced to backend server DB for Admin Panel visibility
+      // Bridge: Guarantee external/Google session user is synced to backend server DB with auth token
       try {
-        fetch(apiUrl('/api/users/sync-profile'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uid: data.uid,
-            email: data.email,
-            displayName: data.displayName || data.name || (data.email ? data.email.split('@')[0] : 'User'),
-            name: data.displayName || data.name || (data.email ? data.email.split('@')[0] : 'User'),
-            photoURL: data.photoURL || null,
-            plan: data.plan || 'free',
-            provider: data.provider || 'google'
-          })
-        }).catch(() => {});
+        const bearerTok = token || (typeof window !== 'undefined' ? localStorage.getItem('invocentric_jwt_token') : '');
+        if (bearerTok) {
+          fetch(apiUrl('/api/users/sync-profile'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${bearerTok}`
+            },
+            body: JSON.stringify({
+              displayName: data.displayName || data.name || (data.email ? data.email.split('@')[0] : 'User'),
+              name: data.displayName || data.name || (data.email ? data.email.split('@')[0] : 'User'),
+              photoURL: data.photoURL || null,
+              provider: data.provider || 'google'
+            })
+          }).catch(() => {});
+        }
       } catch (_) {}
     } catch (e) {
       console.warn("Failed to apply synthetic session user:", e);
@@ -2247,21 +2237,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           savedAt: Date.now()
         }));
 
-        // Immediately sync to server DB for instant Admin visibility
+        // Immediately sync to server DB with authenticated ID token
         try {
-          fetch(apiUrl('/api/users/sync-profile'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              uid: cred.user.uid,
-              email: cleanEmail,
-              displayName: formattedName,
-              name: formattedName,
-              plan: 'free',
-              provider: 'email',
-              status: 'Active'
-            })
-          }).catch(() => {});
+          const idTok = await cred.user.getIdToken().catch(() => '');
+          if (idTok) {
+            fetch(apiUrl('/api/users/sync-profile'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${idTok}`
+              },
+              body: JSON.stringify({
+                displayName: formattedName,
+                name: formattedName,
+                provider: 'email'
+              })
+            }).catch(() => {});
+          }
         } catch (_) {}
       }
     } catch (error) {
@@ -2401,9 +2393,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem('email_otp_session');
       localStorage.removeItem('invocentric_mobile_auth');
       localStorage.removeItem('invocentric_mobile_session');
+      localStorage.removeItem('invocentric_admin_override');
+      localStorage.removeItem('firestore_quota_exceeded');
+      localStorage.removeItem('firestore_quota_exceeded_timestamp');
+      localStorage.removeItem('is_offline_mode');
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.removeItem('invocentric_mobile_auth');
         sessionStorage.removeItem('invocentric_mobile_session');
+        sessionStorage.removeItem('invocentric_impersonated_user');
       }
       clearGlobalProfileBackup();
     } catch (storageErr) {
